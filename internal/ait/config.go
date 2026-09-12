@@ -20,8 +20,14 @@ func ProjectRoot() (string, error) {
 	root := cwd
 	current := cwd
 	for {
-		if _, err := os.Stat(filepath.Join(current, ".git")); err == nil {
+		gitPath := filepath.Join(current, ".git")
+		if info, err := os.Stat(gitPath); err == nil {
 			root = current
+			if info.Mode().IsRegular() {
+				if mainRoot, ok := mainCheckoutFromGitFile(gitPath); ok {
+					root = mainRoot
+				}
+			}
 			break
 		}
 		parent := filepath.Dir(current)
@@ -32,6 +38,51 @@ func ProjectRoot() (string, error) {
 	}
 
 	return root, nil
+}
+
+// mainCheckoutFromGitFile resolves the .git file of a linked git worktree to
+// the main checkout, so every worktree shares one .ait/ait.db. It reports false
+// for anything that does not look like a linked-worktree pointer.
+func mainCheckoutFromGitFile(gitFilePath string) (string, bool) {
+	data, err := os.ReadFile(gitFilePath)
+	if err != nil {
+		return "", false
+	}
+
+	const prefix = "gitdir:"
+	line := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(line, prefix) {
+		return "", false
+	}
+
+	gitdir := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+	if gitdir == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(filepath.Dir(gitFilePath), gitdir)
+	}
+	gitdir = filepath.Clean(gitdir)
+
+	dir := gitdir
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		if filepath.Base(parent) == "worktrees" {
+			gitDir := filepath.Dir(parent)
+			if filepath.Base(gitDir) != ".git" {
+				return "", false
+			}
+			root := filepath.Dir(gitDir)
+			if root == "" || root == "." {
+				return "", false
+			}
+			return root, true
+		}
+		dir = parent
+	}
 }
 
 func NormalizePrefix(value string) (string, error) {
