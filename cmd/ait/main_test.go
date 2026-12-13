@@ -3934,6 +3934,9 @@ type displayFixtureIssues struct {
 	openSub     ait.Issue // open, child of closedTask
 	epicDone    ait.Issue // closed top-level epic
 	priorityOne ait.Issue // open P1 top-level task
+
+	cancelledEpic ait.Issue // cancelled top-level epic
+	cancelledTask ait.Issue // in_progress, child of cancelledEpic
 }
 
 // createDisplayFixture builds a hierarchy where open issues sit under parents
@@ -3956,6 +3959,13 @@ func createDisplayFixture(t *testing.T, a *ait.App) displayFixtureIssues {
 	for _, iss := range []ait.Issue{f.epic, f.closedTask, f.epicDone} {
 		runJSONCommand[ait.Issue](t, a, []string{"close", iss.ID}, nil)
 	}
+
+	// A cancelled parent is filtered out like a closed one, so its still-active
+	// child has to be promoted too.
+	runJSONCommand(t, a, []string{"create", "--title", "Abandoned plan", "--type", "epic"}, &f.cancelledEpic)
+	runJSONCommand(t, a, []string{"create", "--title", "Salvage the retry queue", "--parent", f.cancelledEpic.ID}, &f.cancelledTask)
+	runJSONCommand[ait.Issue](t, a, []string{"update", f.cancelledTask.ID, "--status", "in_progress"}, nil)
+	runJSONCommand[ait.Issue](t, a, []string{"cancel", f.cancelledEpic.ID}, nil)
 
 	return f
 }
@@ -4141,19 +4151,22 @@ func TestListTreePromotesOrphansWithoutAddingAncestors(t *testing.T) {
 			}
 		})
 
-		// The closed epic and the closed task are filtered out by default, so
-		// their open descendants must be promoted instead of dropped.
+		// The closed epic, the closed task and the cancelled epic are filtered
+		// out by default, so their active descendants must be promoted instead
+		// of dropped.
 		for _, id := range parseTreeIDs(t, out) {
-			if id == f.epic.ID {
+			switch id {
+			case f.epic.ID:
 				t.Fatalf("closed epic %s must not be rendered by default:\n%s", f.epic.ID, out)
-			}
-			if id == f.closedTask.ID {
+			case f.closedTask.ID:
 				t.Fatalf("closed task %s must not be rendered by default:\n%s", f.closedTask.ID, out)
+			case f.cancelledEpic.ID:
+				t.Fatalf("cancelled epic %s must not be rendered by default:\n%s", f.cancelledEpic.ID, out)
 			}
 		}
 
 		roots := treeRootIDs(out)
-		for _, id := range []string{f.initiative.ID, f.openTask.ID, f.openSub.ID, f.priorityOne.ID} {
+		for _, id := range []string{f.initiative.ID, f.openTask.ID, f.openSub.ID, f.priorityOne.ID, f.cancelledTask.ID} {
 			found := false
 			for _, root := range roots {
 				if root == id {
@@ -4164,8 +4177,8 @@ func TestListTreePromotesOrphansWithoutAddingAncestors(t *testing.T) {
 				t.Fatalf("expected %s promoted to a display root, roots were %v:\n%s", id, roots, out)
 			}
 		}
-		if len(roots) != 4 {
-			t.Fatalf("expected exactly 4 display roots, got %v:\n%s", roots, out)
+		if len(roots) != 5 {
+			t.Fatalf("expected exactly 5 display roots, got %v:\n%s", roots, out)
 		}
 		if !strings.Contains(out, "├── "+f.subtask.ID+"  Handle retry") && !strings.Contains(out, "└── "+f.subtask.ID+"  Handle retry") {
 			t.Fatalf("expected %s nested under the promoted root:\n%s", f.subtask.ID, out)

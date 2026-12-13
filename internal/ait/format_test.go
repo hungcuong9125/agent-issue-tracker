@@ -62,6 +62,90 @@ func TestTruncateTitleGraphemeClusterCases(t *testing.T) {
 	}
 }
 
+func TestTruncateTitleBreaksNonEmojiZWJSequences(t *testing.T) {
+	// ZWJ only joins emoji: plain text glued with U+200D must not collapse into
+	// one cluster, or any title could dodge the max by interleaving ZWJs.
+	title := strings.Repeat("a\u200D", 60)
+	got := truncateTitle(title, 45)
+
+	if got == title {
+		t.Fatalf("non-emoji ZWJ sequence bypassed the max: got the whole %d-rune title", utf8.RuneCountInString(got))
+	}
+	if want := strings.Repeat("a\u200D", 44) + "…"; got != want {
+		t.Fatalf("truncateTitle(non-emoji ZWJ, 45) = %q, want %q", got, want)
+	}
+
+	// The same guard holds for Vietnamese letters and for interleaved text.
+	for _, tc := range []struct {
+		name  string
+		title string
+	}{
+		{"vietnamese", strings.Repeat("ế\u200D", 60)},
+		{"mixed", strings.Repeat("ab\u200D", 60)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateTitle(tc.title, 45)
+			if !utf8.ValidString(got) {
+				t.Fatalf("expected valid UTF-8, got %q", got)
+			}
+			if !strings.HasSuffix(got, "…") {
+				t.Fatalf("expected the title to be truncated, got %q", got)
+			}
+			if n := utf8.RuneCountInString(got); n > 45*2+1 {
+				t.Fatalf("expected at most 45 clusters plus the ellipsis, got %d runes in %q", n, got)
+			}
+		})
+	}
+
+	// A ZWJ that joins emoji still binds its cluster together.
+	family := "\U0001F468\u200D\U0001F469\u200D\U0001F467"
+	if got, want := truncateTitle(strings.Repeat(family, 3), 2), family+"…"; got != want {
+		t.Fatalf("emoji ZWJ sequence lost its clusters: got %q, want %q", got, want)
+	}
+	// A ZWJ followed by plain text ends the emoji cluster instead of swallowing
+	// it, so the truncated output never gains runes from a dangling joiner.
+	if got, want := truncateTitle("\U0001F468\u200Dabc", 2), "\U0001F468\u200D…"; got != want {
+		t.Fatalf("truncateTitle(%q, 2) = %q, want %q", "\U0001F468\u200Dabc", got, want)
+	}
+}
+
+func TestTruncateTitleKeepsFlagPairsTogether(t *testing.T) {
+	flag := "\U0001F1FB\U0001F1F3" // 🇻🇳 = two regional indicators, one cluster
+
+	cases := []struct {
+		name  string
+		title string
+		max   int
+		want  string
+	}{
+		{"pairs_over_max", strings.Repeat(flag, 60), 45, strings.Repeat(flag, 44) + "…"},
+		{"pairs_under_max", strings.Repeat(flag, 20), 45, strings.Repeat(flag, 20)},
+		{"pairs_exactly_max", strings.Repeat(flag, 45), 45, strings.Repeat(flag, 45)},
+		{"pairs_max_one", strings.Repeat(flag, 2), 1, "…"},
+		{"pairs_cut_on_a_pair_boundary", strings.Repeat(flag, 3), 2, flag + "…"},
+		{"even_indicator_run_pairs_up", strings.Repeat("\U0001F1FB", 60), 45, strings.Repeat("\U0001F1FB", 60)},
+		{"odd_indicator_run_truncates_on_a_pair_boundary", strings.Repeat("\U0001F1FB", 91), 45, strings.Repeat("\U0001F1FB", 88) + "…"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateTitle(tc.title, tc.max)
+			if got != tc.want {
+				t.Fatalf("truncateTitle(%q, %d) = %q, want %q", tc.title, tc.max, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncateTitle(%q, %d) returned invalid UTF-8: %q", tc.title, tc.max, got)
+			}
+		})
+	}
+
+	// A pair must never be split in half at the truncation point.
+	got := truncateTitle(strings.Repeat(flag, 60), 45)
+	if strings.HasSuffix(strings.TrimSuffix(got, "…"), "\U0001F1FB") {
+		t.Fatalf("truncation split a flag pair: %q", got)
+	}
+}
+
 func TestTruncateTitleKeepsCombiningMarksAttached(t *testing.T) {
 	title := strings.Repeat("e\u0301", 60)
 	got := truncateTitle(title, 45)
@@ -222,25 +306,7 @@ func TestFormatHumanListDeepHierarchyIndent(t *testing.T) {
 	}
 }
 
-// --- output parsers used by the assertions above ---
-
-func treeIDsFromOutput(out string) []string {
-	var ids []string
-	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		rest := line
-		if idx := strings.Index(line, "── "); idx >= 0 {
-			rest = line[idx+len("── "):]
-		}
-		fields := strings.Fields(rest)
-		if len(fields) > 0 {
-			ids = append(ids, fields[0])
-		}
-	}
-	return ids
-}
+// --- output parser used by the assertions above ---
 
 func humanIDsFromOutput(out string) []string {
 	var ids []string

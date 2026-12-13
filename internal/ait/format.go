@@ -18,65 +18,96 @@ func truncateTitle(s string, max int) string {
 		s = strings.ToValidUTF8(s, "\uFFFD")
 	}
 
-	starts := graphemeClusterStarts(s)
-	if len(starts) <= max {
+	cut, truncated := firstClustersCut(s, max)
+	if !truncated {
 		return s
 	}
 	if max == 1 {
 		return "…"
 	}
-	return s[:starts[max-1]] + "…"
+	return s[:cut] + "…"
 }
 
-// graphemeClusterStarts returns the byte offset of every grapheme cluster in s.
-// It implements the UAX #29 rules that matter for titles (combining marks,
-// variation selectors, emoji modifiers, ZWJ sequences, regional indicators).
-func graphemeClusterStarts(s string) []int {
-	starts := make([]int, 0, len(s))
-	var prev rune
-	var prevIsZWJ bool
-	regionalIndicators := 0
+// firstClustersCut returns the byte offset at which cluster number max starts,
+// and whether s holds more than max clusters. The ellipsis takes the place of
+// that last cluster, so a truncated title is still max clusters wide. The scan
+// stops once the answer is known, and keeps no per-cluster state.
+func firstClustersCut(s string, max int) (int, bool) {
+	var (
+		prev         rune
+		prevIsZWJ    bool
+		clusterEmoji bool
+		riRun        int
+		clusters     int
+		cut          int
+	)
 
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if i == 0 || breaksBefore(prev, r, prevIsZWJ, regionalIndicators) {
-			starts = append(starts, i)
+	for i, r := range s {
+		if i == 0 {
+			clusters = 1
+		} else if breaksBefore(prev, r, prevIsZWJ && clusterEmoji, riRun) {
+			clusters++
+			if clusters > max {
+				return cut, true
+			}
+			cut = i
+			clusterEmoji = false
 		}
 
+		// clusterEmoji tracks whether the cluster's base is an emoji, which is
+		// what lets a ZWJ join: a ZWJ followed by plain text ends the cluster.
+		if !isGraphemeExtend(r) && r != '\u200D' {
+			clusterEmoji = isEmojiRune(r)
+		}
 		switch {
-		case r == '\u200D':
-			prevIsZWJ = true
-		case isRegionalIndicator(r) && isRegionalIndicator(prev):
-			prevIsZWJ = false
-			regionalIndicators++
-		case isRegionalIndicator(r):
-			prevIsZWJ = false
-			regionalIndicators = 1
+		case !isRegionalIndicator(r):
+			riRun = 0
+		case isRegionalIndicator(prev) && riRun > 0:
+			riRun++
 		default:
-			prevIsZWJ = false
-			regionalIndicators = 0
+			riRun = 1
 		}
 
+		prevIsZWJ = r == '\u200D'
 		prev = r
-		i += size
 	}
 
-	return starts
+	return len(s), false
 }
 
 // breaksBefore reports whether a grapheme cluster boundary falls between prev
-// and next. regionalIndicators counts the run of regional indicators ending at
-// prev (0 when prev is not one).
-func breaksBefore(prev, next rune, prevIsZWJ bool, regionalIndicators int) bool {
+// and next. joinsEmoji is true when prev is a ZWJ whose cluster has an emoji
+// base, so only emoji ZWJ sequences stay joined. riRun counts the run of
+// regional indicators ending at prev (0 when prev is not one).
+func breaksBefore(prev, next rune, joinsEmoji bool, riRun int) bool {
 	switch {
-	case prevIsZWJ, next == '\u200D', isGraphemeExtend(next):
+	case next == '\u200D', isGraphemeExtend(next):
 		return false
-	case prev == '\r' && next == '\n':
+	case joinsEmoji && isEmojiRune(next):
 		return false
-	case isRegionalIndicator(prev) && isRegionalIndicator(next) && regionalIndicators%2 == 1:
+	case isRegionalIndicator(prev) && isRegionalIndicator(next) && riRun%2 == 1:
 		return false
 	}
 	return true
+}
+
+// isEmojiRune reports whether r can take part in an emoji ZWJ sequence. The
+// stdlib exposes no Extended_Pictographic property, so this is Unicode's So
+// category plus the blocks that carry pictographs.
+func isEmojiRune(r rune) bool {
+	if unicode.Is(unicode.So, r) {
+		return true
+	}
+	switch {
+	case r >= 0x1F000 && r <= 0x1FAFF, // emoji blocks, incl. regional indicators
+		r >= 0x231A && r <= 0x23FA,
+		r >= 0x25AA && r <= 0x25FE,
+		r >= 0x2600 && r <= 0x27BF,
+		r >= 0x2B05 && r <= 0x2B55,
+		r == 0x3030, r == 0x303D, r == 0x3297, r == 0x3299:
+		return true
+	}
+	return false
 }
 
 // isGraphemeExtend reports whether r attaches to the preceding cluster.
