@@ -62,7 +62,7 @@ It's not designed to handle cross-team shared issues, work, projects.  The inter
 - `show`
 - `list` (`--type`, `--status`, `--priority`, `--parent`, `--all`, `--long`, `--human`, `--tree`, `--limit`, `--offset`, `--sort`)
 - `status`
-- `search` (`--limit`, `--offset`)
+- `search` (`--limit`, `--offset`, `--sort`)
 - `update` (`--title`, `--description`, `--status`, `--priority`)
 - `close` (`--cascade`, `--note`, `--reason` — alias for `--note`)
 - `reopen`
@@ -136,7 +136,7 @@ Responses with pagination include `total_count` and `has_more` metadata in the J
 Both `list` and `search` support offset-based pagination to navigate large result sets:
 
 - `--limit <n>` — maximum number of issues to return
-- `--offset <n>` — number of issues to skip (zero-indexed)
+- `--offset <n>` — number of issues to skip (zero-indexed, requires `--limit`)
 
 When pagination is active, the JSON response includes:
 - `total_count` — total matching issues before applying `--limit`/`--offset`
@@ -150,18 +150,18 @@ ait list --status open --limit 20        # paginated filtered list
 
 ### Sorting
 
-The `list` command supports ordering results via `--sort <field>`:
+`list` and `search` order results by creation time via `--sort <order>`:
 
-- `id` — by issue ID (default deterministic order)
-- `priority` — by priority (`P0` -> `P1` -> `P2` -> ...)
-- `created` — by creation timestamp
-- `updated` — by last updated timestamp
+- `oldest` — oldest first (default)
+- `newest` — newest first
 
 ```bash
-ait list --sort priority                 # order by priority
-ait list --sort created --limit 10       # 10 oldest issues
-ait list --human --sort updated          # tabular human view sorted by last update
+ait list --sort newest                   # newest issues first
+ait list --sort newest --limit 10        # 10 newest issues
+ait list --human --sort newest           # tabular human view, newest first
 ```
+
+`--tree` renders the whole hierarchy, so it rejects `--limit`/`--offset` with a usage error.
 
 ## Output Modes
 

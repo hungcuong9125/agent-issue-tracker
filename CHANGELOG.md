@@ -7,11 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `list --tree` and `list --human` no longer drop issues whose parent falls outside the matched set — the default closed/cancelled filter, `--status`/`--type`/`--parent`, or a `--human` page. Such an issue is promoted to a display root, so each matched id renders exactly once, its matching descendants stay nested under it, and no non-matching ancestor is invented to reach it.
+- `list --tree`/`--human` title truncation now cuts on grapheme-cluster boundaries instead of raw bytes, so Vietnamese NFC/NFD titles, variation selectors, skin-tone modifiers and ZWJ emoji are no longer split into invalid UTF-8. Stored titles are untouched; bytes that are already invalid are repaired with U+FFFD at render time only. The human table's suffix column width is clamped to stay positive in deep hierarchies.
+
 ## [1.15.0] - 2026-08-29
 
 ### Added
 - `--limit` and `--offset` flags on `list` and `search` commands for pagination support, returning `total_count` and `has_more` metadata in JSON responses.
-- `--sort <field>` flag on `list` command to sort issues by `id`, `priority`, `created`, or `updated`.
+- `--sort <order>` flag on `list` and `search` for creation-time ordering: `oldest` (default) or `newest`.
 - Project documentation in `docs/` including `WORKSPACE_PROTOCOL.md`, `issue-policy.md`, `FEATURE_INTAKE.md`, and design/review briefs.
 - Multi-repo orchestration and recap skills under `docs/ait-skills/` (`ait-fleet`, `ait-recap`, `PEER_REVIEW.md`).
 
