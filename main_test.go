@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"agent-issue-tracker/internal/ait"
 	_ "modernc.org/sqlite"
@@ -3917,6 +3918,375 @@ func TestSearchPagination(t *testing.T) {
 			}
 			if cliErr.Code != "usage" {
 				t.Fatalf("expected usage error code for %v, got %q", args, cliErr.Code)
+			}
+		}
+	})
+}
+
+// --- ait list --tree/--human: id parity and UTF-8 safe titles ---
+
+type displayFixtureIssues struct {
+	initiative  ait.Issue
+	epic        ait.Issue // closed, child of initiative
+	openTask    ait.Issue // in_progress, child of epic
+	subtask     ait.Issue // open, child of openTask
+	closedTask  ait.Issue // closed, child of epic
+	openSub     ait.Issue // open, child of closedTask
+	epicDone    ait.Issue // closed top-level epic
+	priorityOne ait.Issue // open P1 top-level task
+}
+
+// createDisplayFixture builds a hierarchy where open issues sit under parents
+// that the default, --status and --parent filters exclude, which is exactly the
+// case the display formatters used to drop silently.
+func createDisplayFixture(t *testing.T, a *ait.App) displayFixtureIssues {
+	t.Helper()
+	var f displayFixtureIssues
+
+	runJSONCommand(t, a, []string{"create", "--title", "Vision", "--type", "initiative"}, &f.initiative)
+	runJSONCommand(t, a, []string{"create", "--title", "Foundation epic", "--type", "epic", "--parent", f.initiative.ID}, &f.epic)
+	runJSONCommand(t, a, []string{"create", "--title", "Wire the sync loop", "--parent", f.epic.ID}, &f.openTask)
+	runJSONCommand[ait.Issue](t, a, []string{"update", f.openTask.ID, "--status", "in_progress"}, nil)
+	runJSONCommand(t, a, []string{"create", "--title", "Handle retry", "--parent", f.openTask.ID}, &f.subtask)
+	runJSONCommand(t, a, []string{"create", "--title", "Retire legacy", "--parent", f.epic.ID}, &f.closedTask)
+	runJSONCommand(t, a, []string{"create", "--title", "Port legacy fixtures", "--parent", f.closedTask.ID}, &f.openSub)
+	runJSONCommand(t, a, []string{"create", "--title", "Shipped epic", "--type", "epic"}, &f.epicDone)
+	runJSONCommand(t, a, []string{"create", "--title", "Fix P1 regression", "--priority", "P1"}, &f.priorityOne)
+
+	for _, iss := range []ait.Issue{f.epic, f.closedTask, f.epicDone} {
+		runJSONCommand[ait.Issue](t, a, []string{"close", iss.ID}, nil)
+	}
+
+	return f
+}
+
+func listJSONIDs(t *testing.T, a *ait.App, args []string) []string {
+	t.Helper()
+	var payload struct {
+		Issues []ait.IssueRef `json:"issues"`
+	}
+	runJSONCommand(t, a, append([]string{"list"}, args...), &payload)
+
+	ids := make([]string, len(payload.Issues))
+	for i, iss := range payload.Issues {
+		ids[i] = iss.ID
+	}
+	return ids
+}
+
+func listTreeIDs(t *testing.T, a *ait.App, args []string) []string {
+	t.Helper()
+	out := captureStdout(t, func() {
+		if err := a.Run(context.Background(), append([]string{"list", "--tree"}, args...)); err != nil {
+			t.Fatalf("list --tree %v failed: %v", args, err)
+		}
+	})
+	if !utf8.ValidString(out) {
+		t.Fatalf("list --tree %v produced invalid UTF-8: %q", args, out)
+	}
+	return parseTreeIDs(t, out)
+}
+
+func listHumanIDs(t *testing.T, a *ait.App, args []string) []string {
+	t.Helper()
+	out := captureStdout(t, func() {
+		if err := a.Run(context.Background(), append([]string{"list", "--human"}, args...)); err != nil {
+			t.Fatalf("list --human %v failed: %v", args, err)
+		}
+	})
+	if !utf8.ValidString(out) {
+		t.Fatalf("list --human %v produced invalid UTF-8: %q", args, out)
+	}
+	return parseHumanIDs(t, out)
+}
+
+// parseTreeIDs returns the issue ids rendered by --tree. Roots print the full
+// id in the first column; children print the full id after the connector.
+func parseTreeIDs(t *testing.T, out string) []string {
+	t.Helper()
+	var ids []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		rest := line
+		if idx := strings.Index(line, "── "); idx >= 0 {
+			rest = line[idx+len("── "):]
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			t.Fatalf("could not parse tree line %q", line)
+		}
+		ids = append(ids, fields[0])
+	}
+	return ids
+}
+
+// parseHumanIDs returns the issue ids rendered by --human, re-attaching the
+// ".N" suffix shown for nested rows to the id of its display root.
+func parseHumanIDs(t *testing.T, out string) []string {
+	t.Helper()
+	var ids []string
+	root := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			t.Fatalf("could not parse human line %q", line)
+		}
+		if strings.HasPrefix(line, " ") {
+			if root == "" {
+				t.Fatalf("human output has an indented row before any root: %q", line)
+			}
+			ids = append(ids, root+fields[0])
+			continue
+		}
+		root = fields[0]
+		ids = append(ids, root)
+	}
+	return ids
+}
+
+// treeRootIDs returns the ids that own a top-level block in --tree output.
+func treeRootIDs(out string) []string {
+	var ids []string
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimLeft(line, " │")
+		if strings.TrimSpace(trimmed) == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "├") || strings.HasPrefix(trimmed, "└") {
+			continue
+		}
+		ids = append(ids, strings.Fields(trimmed)[0])
+	}
+	return ids
+}
+
+func assertDisplayParity(t *testing.T, label string, want, got []string) {
+	t.Helper()
+
+	wantSet := make(map[string]bool, len(want))
+	for _, id := range want {
+		wantSet[id] = true
+	}
+
+	seen := make(map[string]int, len(got))
+	for _, id := range got {
+		seen[id]++
+	}
+
+	for _, id := range want {
+		switch seen[id] {
+		case 1:
+		case 0:
+			t.Fatalf("%s: issue %s missing from display output (json=%v, display=%v)", label, id, want, got)
+		default:
+			t.Fatalf("%s: issue %s rendered %d times (json=%v, display=%v)", label, id, seen[id], want, got)
+		}
+	}
+	for id, n := range seen {
+		if !wantSet[id] {
+			t.Fatalf("%s: display output contains %s (x%d) that JSON list did not match (json=%v, display=%v)", label, id, n, want, got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%s: expected %d rows, got %d (json=%v, display=%v)", label, len(want), len(got), want, got)
+	}
+}
+
+func TestListTreeAndHumanParityAcrossFilters(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		f := createDisplayFixture(t, a)
+
+		filters := [][]string{
+			{},
+			{"--status", "open"},
+			{"--status", "in_progress"},
+			{"--status", "closed"},
+			{"--type", "task", "--status", "open"},
+			{"--type", "task"},
+			{"--type", "epic", "--all"},
+			{"--priority", "P1"},
+			{"--parent", f.epic.ID},
+			{"--parent", f.closedTask.ID},
+			{"--all"},
+			{"--all", "--type", "task"},
+			{"--sort", "newest"},
+			{"--all", "--sort", "newest"},
+		}
+
+		for _, filter := range filters {
+			label := "list " + strings.Join(filter, " ")
+			want := listJSONIDs(t, a, filter)
+			if len(want) == 0 {
+				t.Fatalf("%s: fixture should match at least one issue", label)
+			}
+
+			assertDisplayParity(t, label+" --tree", want, listTreeIDs(t, a, filter))
+			assertDisplayParity(t, label+" --human", want, listHumanIDs(t, a, filter))
+		}
+	})
+}
+
+func TestListTreePromotesOrphansWithoutAddingAncestors(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		f := createDisplayFixture(t, a)
+
+		out := captureStdout(t, func() {
+			if err := a.Run(ctx, []string{"list", "--tree"}); err != nil {
+				t.Fatalf("list --tree failed: %v", err)
+			}
+		})
+
+		// The closed epic and the closed task are filtered out by default, so
+		// their open descendants must be promoted instead of dropped.
+		for _, id := range parseTreeIDs(t, out) {
+			if id == f.epic.ID {
+				t.Fatalf("closed epic %s must not be rendered by default:\n%s", f.epic.ID, out)
+			}
+			if id == f.closedTask.ID {
+				t.Fatalf("closed task %s must not be rendered by default:\n%s", f.closedTask.ID, out)
+			}
+		}
+
+		roots := treeRootIDs(out)
+		for _, id := range []string{f.initiative.ID, f.openTask.ID, f.openSub.ID, f.priorityOne.ID} {
+			found := false
+			for _, root := range roots {
+				if root == id {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected %s promoted to a display root, roots were %v:\n%s", id, roots, out)
+			}
+		}
+		if len(roots) != 4 {
+			t.Fatalf("expected exactly 4 display roots, got %v:\n%s", roots, out)
+		}
+		if !strings.Contains(out, "├── "+f.subtask.ID+"  Handle retry") && !strings.Contains(out, "└── "+f.subtask.ID+"  Handle retry") {
+			t.Fatalf("expected %s nested under the promoted root:\n%s", f.subtask.ID, out)
+		}
+	})
+}
+
+func TestListHumanShowsChildrenWhoseParentIsFilteredOut(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		f := createDisplayFixture(t, a)
+
+		out := captureStdout(t, func() {
+			if err := a.Run(ctx, []string{"list", "--human", "--all", "--parent", f.epic.ID}); err != nil {
+				t.Fatalf("list --human failed: %v", err)
+			}
+		})
+
+		var lines []string
+		for _, line := range strings.Split(out, "\n") {
+			if strings.TrimSpace(line) != "" {
+				lines = append(lines, line)
+			}
+		}
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 rows for the epic's two matched children, got %d:\n%s", len(lines), out)
+		}
+		for i, want := range []ait.Issue{f.openTask, f.closedTask} {
+			if !strings.HasPrefix(lines[i], want.ID) {
+				t.Fatalf("expected %s to start row %d, got %q", want.ID, i, lines[i])
+			}
+			if !strings.Contains(lines[i], want.Title) {
+				t.Fatalf("expected %q on row %d, got %q", want.Title, i, lines[i])
+			}
+		}
+		for _, id := range parseHumanIDs(t, out) {
+			if id == f.epic.ID {
+				t.Fatalf("epic %s does not match --parent and must not be rendered:\n%s", f.epic.ID, out)
+			}
+		}
+	})
+}
+
+func TestListHumanPaginationParityWithOrphans(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		createDisplayFixture(t, a)
+
+		pages := [][]string{
+			{"--all", "--limit", "1", "--offset", "1"},
+			{"--all", "--limit", "2", "--offset", "2"},
+			{"--all", "--limit", "3", "--offset", "4"},
+			{"--all", "--limit", "2", "--offset", "5"},
+			{"--limit", "1", "--offset", "0"},
+			{"--limit", "4", "--offset", "0"},
+			{"--limit", "3", "--offset", "2"},
+			{"--all", "--sort", "newest", "--limit", "2", "--offset", "3"},
+		}
+
+		for _, page := range pages {
+			label := "list " + strings.Join(page, " ")
+			want := listJSONIDs(t, a, page)
+			if len(want) == 0 {
+				t.Fatalf("%s: expected a non-empty page", label)
+			}
+			assertDisplayParity(t, label+" --human", want, listHumanIDs(t, a, page))
+		}
+	})
+}
+
+func TestListDisplayTruncatesLongUTF8TitlesWithoutCorruption(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		runJSONCommand[map[string]string](t, a, []string{"init", "--prefix", "utf8"}, nil)
+
+		// displayed is the exact 45-cluster rendering the formatter must emit.
+		cases := []struct{ title, displayed string }{
+			{
+				"Kế hoạch đồng bộ hoá dữ liệu người dùng sang hệ thống lưu trữ mới",
+				"Kế hoạch đồng bộ hoá dữ liệu người dùng sang…",
+			},
+			{strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 44) + "…"},
+			{strings.Repeat("\U0001F680", 60), strings.Repeat("\U0001F680", 44) + "…"},
+			{strings.Repeat("\u2764\uFE0F", 60), strings.Repeat("\u2764\uFE0F", 44) + "…"},
+			{
+				strings.Repeat("\U0001F468\u200D\U0001F469\u200D\U0001F467", 60),
+				strings.Repeat("\U0001F468\u200D\U0001F469\u200D\U0001F467", 44) + "…",
+			},
+		}
+
+		created := make([]ait.Issue, 0, len(cases))
+		for _, tc := range cases {
+			var iss ait.Issue
+			runJSONCommand(t, a, []string{"create", "--title", tc.title}, &iss)
+			created = append(created, iss)
+		}
+
+		for _, flag := range []string{"--human", "--tree"} {
+			out := captureStdout(t, func() {
+				if err := a.Run(ctx, []string{"list", flag}); err != nil {
+					t.Fatalf("list %s failed: %v", flag, err)
+				}
+			})
+			if !utf8.ValidString(out) {
+				t.Fatalf("list %s produced invalid UTF-8: %q", flag, out)
+			}
+			if strings.Contains(out, "\uFFFD") {
+				t.Fatalf("list %s replaced multi-byte characters: %q", flag, out)
+			}
+			for i, tc := range cases {
+				if !strings.Contains(out, tc.displayed) {
+					t.Fatalf("list %s rendered title %d as something other than %q:\n%s", flag, i, tc.displayed, out)
+				}
+			}
+		}
+
+		// Stored titles must stay byte-identical.
+		for _, iss := range created {
+			var shown struct {
+				Issue ait.Issue `json:"issue"`
+			}
+			runJSONCommand(t, a, []string{"show", iss.ID}, &shown)
+			if shown.Issue.Title != iss.Title {
+				t.Fatalf("stored title changed for %s: %q != %q", iss.ID, shown.Issue.Title, iss.Title)
 			}
 		}
 	})
