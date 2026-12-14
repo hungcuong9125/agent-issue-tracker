@@ -194,7 +194,7 @@ silently expand the tracker.
 **Connecting to intake.** If this workspace uses `docs/FEATURE_INTAKE.md`, its
 lane maps onto the hierarchy for `epic` vs `task`, but not for `initiative`:
 `tiny`/`normal` work is a plain task (no epic needed); `high-risk` work that
-requires an active ExecPlan (`docs/PLANS.md`) becomes an epic, with each
+requires an active ExecPlan becomes an epic, with each
 "Direction And Work Units" item as a task underneath it. Neither lane decides
 `initiative` — that is a separate, rarer call about whether a whole
 multi-epic program shares one strategic vision, not about any single
@@ -208,7 +208,7 @@ initiatives in one project is normal too — initiative count is not a target to
 minimize or a structure to consolidate into one. Create an initiative only
 when a *second* epic needs that shared "why" to be readable in one place; a
 single-epic initiative is an epic with extra ceremony. If this workspace has
-`framework/issue-policy.md`, it is the canonical statement of this rule —
+`docs/issue-policy.md`, it is the canonical statement of this rule —
 read it before restructuring an existing tracker.
 
 ## Priorities

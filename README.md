@@ -378,11 +378,10 @@ This keeps issue state close to the codebase it belongs to and makes it easy to 
 
 ## Agent Skills and Documentation Protocols
 
-The repository includes pre-written skills, agents, and workspace protocols under `docs/` and `claude/`:
+The repository includes pre-written skills, agents, and planning guides under `docs/` and `claude/`:
 
-### Workspace Protocols (`docs/`)
+### Planning guides (`docs/`)
 
-- **[`docs/WORKSPACE_PROTOCOL.md`](docs/WORKSPACE_PROTOCOL.md)** — operational protocol for agents working in multi-workspace environments
 - **[`docs/issue-policy.md`](docs/issue-policy.md)** — guidelines on issue lifecycles, statuses, and updates
 - **[`docs/FEATURE_INTAKE.md`](docs/FEATURE_INTAKE.md)** — intake process for planning and structuring new features into initiatives, epics, and tasks
 
