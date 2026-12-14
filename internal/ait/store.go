@@ -13,8 +13,42 @@ import (
 
 type App struct {
 	db      *sql.DB
+	q       querier // db, or the open tx inside withTx
 	dbPath  string
 	created bool // db file (or in-memory db) did not exist before this session opened it
+}
+
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// withTx runs fn against an App bound to one write transaction (BEGIN
+// IMMEDIATE via the DSN). Nested calls reuse the outer transaction.
+func (a *App) withTx(ctx context.Context, fn func(tx *App) error) error {
+	if _, nested := a.q.(*sql.Tx); nested {
+		return fn(a)
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(&App{db: a.db, q: tx, dbPath: a.dbPath, created: a.created}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// sqliteDSN carries the per-connection pragmas and the immediate tx lock so
+// every pooled connection gets them, not just the first.
+func sqliteDSN(dbPath string) string {
+	sep := "?"
+	if strings.Contains(dbPath, "?") {
+		sep = "&"
+	}
+	return dbPath + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"
 }
 
 func Open(ctx context.Context, dbPath string) (*App, error) {
@@ -44,7 +78,7 @@ func Open(ctx context.Context, dbPath string) (*App, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath))
 	if err != nil {
 		return nil, err
 	}
@@ -53,14 +87,6 @@ func Open(ctx context.Context, dbPath string) (*App, error) {
 		db.SetMaxOpenConns(1)
 	}
 
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON;`); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if _, err := db.ExecContext(ctx, `PRAGMA busy_timeout = 5000;`); err != nil {
-		db.Close()
-		return nil, err
-	}
 	if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL;`); err != nil {
 		db.Close()
 		return nil, err
@@ -70,7 +96,7 @@ func Open(ctx context.Context, dbPath string) (*App, error) {
 		return nil, err
 	}
 
-	return &App{db: db, dbPath: dbPath, created: created}, nil
+	return &App{db: db, q: db, dbPath: dbPath, created: created}, nil
 }
 
 // RequireInitialised returns the "uninitialised" error when the database file
@@ -129,14 +155,14 @@ func (a *App) resolveIssueID(ctx context.Context, key string) (int64, error) {
 	}
 
 	var internalID int64
-	row := a.db.QueryRowContext(ctx, `SELECT id FROM issues WHERE public_id = ?`, key)
+	row := a.q.QueryRowContext(ctx, `SELECT id FROM issues WHERE public_id = ?`, key)
 	if err := row.Scan(&internalID); err == nil {
 		return internalID, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
 
-	row = a.db.QueryRowContext(ctx, `SELECT id FROM issues WHERE legacy_id = ?`, key)
+	row = a.q.QueryRowContext(ctx, `SELECT id FROM issues WHERE legacy_id = ?`, key)
 	if err := row.Scan(&internalID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, &CLIError{Code: "not_found", Message: fmt.Sprintf("issue %s not found", key), ExitCode: 66}
@@ -156,7 +182,7 @@ func (a *App) fetchIssue(ctx context.Context, key string) (Issue, error) {
 }
 
 func (a *App) fetchIssueByInternalID(ctx context.Context, internalID int64) (Issue, error) {
-	row := a.db.QueryRowContext(
+	row := a.q.QueryRowContext(
 		ctx,
 		fmt.Sprintf(
 			`SELECT %s
@@ -186,7 +212,7 @@ func (a *App) fetchIssueRef(ctx context.Context, key string) (IssueRef, error) {
 }
 
 func (a *App) fetchIssueRefByInternalID(ctx context.Context, internalID int64) (IssueRef, error) {
-	row := a.db.QueryRowContext(
+	row := a.q.QueryRowContext(
 		ctx,
 		fmt.Sprintf(`SELECT %s FROM issues i WHERE i.id = ?`, issueRefSelectColumns("i")),
 		internalID,
@@ -217,7 +243,7 @@ func (a *App) fetchChildren(ctx context.Context, parentID int64) ([]Issue, error
 }
 
 func (a *App) fetchBlockers(ctx context.Context, id int64) ([]IssueRef, error) {
-	rows, err := a.db.QueryContext(
+	rows, err := a.q.QueryContext(
 		ctx,
 		fmt.Sprintf(
 			`SELECT %s
@@ -238,7 +264,7 @@ func (a *App) fetchBlockers(ctx context.Context, id int64) ([]IssueRef, error) {
 }
 
 func (a *App) fetchBlocks(ctx context.Context, id int64) ([]IssueRef, error) {
-	rows, err := a.db.QueryContext(
+	rows, err := a.q.QueryContext(
 		ctx,
 		fmt.Sprintf(
 			`SELECT %s
@@ -259,7 +285,7 @@ func (a *App) fetchBlocks(ctx context.Context, id int64) ([]IssueRef, error) {
 }
 
 func (a *App) fetchNotes(ctx context.Context, issueID int64) ([]Note, error) {
-	rows, err := a.db.QueryContext(
+	rows, err := a.q.QueryContext(
 		ctx,
 		`SELECT n.id, i.public_id, n.body, n.created_at
 		 FROM issue_notes n
@@ -285,7 +311,7 @@ func (a *App) fetchNotes(ctx context.Context, issueID int64) ([]Note, error) {
 }
 
 func (a *App) queryIssues(ctx context.Context, query string, params ...any) ([]Issue, error) {
-	rows, err := a.db.QueryContext(ctx, query, params...)
+	rows, err := a.q.QueryContext(ctx, query, params...)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +329,7 @@ func (a *App) queryIssues(ctx context.Context, query string, params ...any) ([]I
 }
 
 func (a *App) queryIssueRefs(ctx context.Context, query string, params ...any) ([]IssueRef, error) {
-	rows, err := a.db.QueryContext(ctx, query, params...)
+	rows, err := a.q.QueryContext(ctx, query, params...)
 	if err != nil {
 		return nil, err
 	}
@@ -394,22 +420,6 @@ func (a *App) fetchAllDescendants(ctx context.Context, parentID int64) ([]Issue,
 	return all, nil
 }
 
-func (a *App) validateParent(ctx context.Context, parentID string) error {
-	_, err := a.fetchIssue(ctx, parentID)
-	return err
-}
-
-func (a *App) hasDirectDependency(ctx context.Context, blockedID, blockerID int64) bool {
-	row := a.db.QueryRowContext(
-		ctx,
-		`SELECT 1 FROM issue_dependencies WHERE blocked_id = ? AND blocker_id = ?`,
-		blockedID,
-		blockerID,
-	)
-	var found int
-	return row.Scan(&found) == nil
-}
-
 func (a *App) isReachable(ctx context.Context, fromID, toID int64) (bool, error) {
 	visited := map[int64]bool{fromID: true}
 	queue := []int64{fromID}
@@ -418,7 +428,7 @@ func (a *App) isReachable(ctx context.Context, fromID, toID int64) (bool, error)
 		current := queue[0]
 		queue = queue[1:]
 
-		rows, err := a.db.QueryContext(ctx,
+		rows, err := a.q.QueryContext(ctx,
 			`SELECT blocker_id FROM issue_dependencies WHERE blocked_id = ?`, current)
 		if err != nil {
 			return false, err
@@ -779,6 +789,24 @@ type flushableTree struct {
 // removed via ON DELETE CASCADE. Issues with live descendants are skipped.
 // Before deleting, it records the flushed issues in flush_history.
 func (a *App) flushTerminalIssues(ctx context.Context, dryRun bool, summary string) (FlushResult, error) {
+	if dryRun {
+		return a.flushTerminalIssuesIn(ctx, true, summary)
+	}
+	var result FlushResult
+	err := a.withTx(ctx, func(tx *App) error {
+		var err error
+		result, err = tx.flushTerminalIssuesIn(ctx, false, summary)
+		return err
+	})
+	if err != nil {
+		return FlushResult{}, err
+	}
+	return result, nil
+}
+
+// flushTerminalIssuesIn selects, records and deletes on a.q; a live flush
+// runs it inside one transaction so history and deletes commit together.
+func (a *App) flushTerminalIssuesIn(ctx context.Context, dryRun bool, summary string) (FlushResult, error) {
 	// Find closed/cancelled root issues (no parent).
 	roots, err := a.queryIssueRefs(ctx,
 		fmt.Sprintf(
@@ -849,11 +877,11 @@ func (a *App) flushTerminalIssues(ctx context.Context, dryRun bool, summary stri
 			if err != nil {
 				return FlushResult{}, err
 			}
-			if _, err := a.db.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, descID); err != nil {
+			if _, err := a.q.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, descID); err != nil {
 				return FlushResult{}, err
 			}
 		}
-		if _, err := a.db.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, tree.rootInternalID); err != nil {
+		if _, err := a.q.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, tree.rootInternalID); err != nil {
 			return FlushResult{}, err
 		}
 	}
@@ -873,6 +901,19 @@ type DeleteResult struct {
 // nothing — delete is the deliberate "this should never have existed" escape
 // hatch, not housekeeping of completed work.
 func (a *App) deleteIssueTree(ctx context.Context, internalID int64, cascade bool) (DeleteResult, error) {
+	var result DeleteResult
+	err := a.withTx(ctx, func(tx *App) error {
+		var err error
+		result, err = tx.deleteIssueTreeIn(ctx, internalID, cascade)
+		return err
+	})
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	return result, nil
+}
+
+func (a *App) deleteIssueTreeIn(ctx context.Context, internalID int64, cascade bool) (DeleteResult, error) {
 	result := DeleteResult{Deleted: make([]IssueRef, 0)}
 
 	root, err := a.fetchIssueRefByInternalID(ctx, internalID)
@@ -906,11 +947,11 @@ func (a *App) deleteIssueTree(ctx context.Context, internalID int64, cascade boo
 	}
 
 	for i := len(descIDs) - 1; i >= 0; i-- {
-		if _, err := a.db.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, descIDs[i]); err != nil {
+		if _, err := a.q.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, descIDs[i]); err != nil {
 			return DeleteResult{}, err
 		}
 	}
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, internalID); err != nil {
+	if _, err := a.q.ExecContext(ctx, `DELETE FROM issues WHERE id = ?`, internalID); err != nil {
 		return DeleteResult{}, err
 	}
 
@@ -927,7 +968,7 @@ func (a *App) deleteIssueTree(ctx context.Context, internalID int64, cascade boo
 // Close reasons are stored as notes with a "Closed: " prefix.
 func (a *App) closeReason(ctx context.Context, issueID int64) (string, error) {
 	var body sql.NullString
-	err := a.db.QueryRowContext(ctx,
+	err := a.q.QueryRowContext(ctx,
 		`SELECT body FROM issue_notes
 		 WHERE issue_id = ? AND body LIKE 'Closed: %'
 		 ORDER BY created_at DESC, id DESC LIMIT 1`,
@@ -952,10 +993,8 @@ type historyItem struct {
 	closeReason    string
 }
 
-// recordFlushHistory collects close reasons then inserts a flush_history
-// row and its items in a single transaction. Close reasons are collected
-// first to avoid holding a transaction while querying (which deadlocks
-// on single-connection in-memory databases).
+// recordFlushHistory inserts a flush_history row and its items on a.q; the
+// caller supplies the transaction so history commits with the deletes.
 func (a *App) recordFlushHistory(ctx context.Context, summary string, trees []flushableTree) error {
 	// Collect all items and their close reasons before starting the transaction.
 	var items []historyItem
@@ -991,13 +1030,7 @@ func (a *App) recordFlushHistory(ctx context.Context, summary string, trees []fl
 		}
 	}
 
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx,
+	res, err := a.q.ExecContext(ctx,
 		`INSERT INTO flush_history (summary, flushed_at) VALUES (?, ?)`,
 		summary, NowUTC(),
 	)
@@ -1010,7 +1043,7 @@ func (a *App) recordFlushHistory(ctx context.Context, summary string, trees []fl
 	}
 
 	for _, item := range items {
-		if _, err := tx.ExecContext(ctx,
+		if _, err := a.q.ExecContext(ctx,
 			`INSERT INTO flush_history_items (flush_id, public_id, type, title, priority, parent_public_id, close_reason)
 			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			flushID, item.publicID, item.issueType, item.title, item.priority, item.parentPublicID, item.closeReason,
@@ -1019,7 +1052,7 @@ func (a *App) recordFlushHistory(ctx context.Context, summary string, trees []fl
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 // fetchFlushHistory returns flush history entries, newest first.
@@ -1038,7 +1071,7 @@ func (a *App) fetchFlushHistory(ctx context.Context, limit int, since string) ([
 		params = append(params, limit)
 	}
 
-	rows, err := a.db.QueryContext(ctx, query, params...)
+	rows, err := a.q.QueryContext(ctx, query, params...)
 	if err != nil {
 		return nil, err
 	}
@@ -1058,7 +1091,7 @@ func (a *App) fetchFlushHistory(ctx context.Context, limit int, since string) ([
 
 	// Fetch items for each entry.
 	for i := range entries {
-		items, err := a.db.QueryContext(ctx,
+		items, err := a.q.QueryContext(ctx,
 			`SELECT public_id, type, title, priority, parent_public_id, close_reason
 			 FROM flush_history_items WHERE flush_id = ? ORDER BY id ASC`,
 			entries[i].ID,
@@ -1123,7 +1156,7 @@ func (a *App) purgeFlushHistory(ctx context.Context, before string, keep int, fu
 
 	// Count what we're about to affect.
 	var entryCount int
-	err := a.db.QueryRowContext(ctx,
+	err := a.q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM flush_history `+whereClause, params...,
 	).Scan(&entryCount)
 	if err != nil {
@@ -1131,7 +1164,7 @@ func (a *App) purgeFlushHistory(ctx context.Context, before string, keep int, fu
 	}
 
 	var itemCount int
-	err = a.db.QueryRowContext(ctx,
+	err = a.q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM flush_history_items WHERE flush_id IN (SELECT id FROM flush_history `+whereClause+`)`, params...,
 	).Scan(&itemCount)
 	if err != nil {
@@ -1140,7 +1173,7 @@ func (a *App) purgeFlushHistory(ctx context.Context, before string, keep int, fu
 
 	if full {
 		// Full purge: delete entries (items cascade).
-		if _, err := a.db.ExecContext(ctx,
+		if _, err := a.q.ExecContext(ctx,
 			`DELETE FROM flush_history `+whereClause, params...,
 		); err != nil {
 			return PurgeResult{}, err
@@ -1149,7 +1182,7 @@ func (a *App) purgeFlushHistory(ctx context.Context, before string, keep int, fu
 	}
 
 	// Compact: delete only items, keep entries.
-	if _, err := a.db.ExecContext(ctx,
+	if _, err := a.q.ExecContext(ctx,
 		`DELETE FROM flush_history_items WHERE flush_id IN (SELECT id FROM flush_history `+whereClause+`)`, params...,
 	); err != nil {
 		return PurgeResult{}, err
@@ -1160,7 +1193,7 @@ func (a *App) purgeFlushHistory(ctx context.Context, before string, keep int, fu
 // allDescendantsTerminal returns true if every descendant of the given
 // issue is closed or cancelled.
 func (a *App) allDescendantsTerminal(ctx context.Context, parentID int64) (bool, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT id, status FROM issues WHERE parent_id = ?`, parentID)
+	rows, err := a.q.QueryContext(ctx, `SELECT id, status FROM issues WHERE parent_id = ?`, parentID)
 	if err != nil {
 		return false, err
 	}
