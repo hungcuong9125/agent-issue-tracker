@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Important
+- This fork's schema migrations 5 and 6 are **not** the migrations 5 and 6 of upstream `ohnotnow/agent-issue-tracker` (v1.16.0 and later). Do not use one database with both.
+
+### Changed
+- `flush`, `init`, `create`, `list`, `ready`, `log`, `log purge`, `update` and `self-update` now reject unexpected positional arguments (usage error, exit 64). They used to be ignored, so `ait flush <id> --dry-run` performed a real flush.
+
 ### Fixed
+- `delete --cascade`, `flush`, `close`/`cancel --note`, `close --cascade`, `note add` and `create` each write in one transaction, so a failure no longer leaves a half-applied change.
+- Two agents claiming the same issue at once can no longer both succeed (`claim`, `update --claim`).
+- Two concurrent `dep add` calls can no longer create a dependency cycle.
+- `update --title ""` or a blank title is rejected instead of bypassing `title is required`.
+- Creating a child after deleting an earlier sibling no longer collides with an existing ID.
+- SQLite `foreign_keys` and `busy_timeout` now apply to every pooled connection.
 - `list --tree` and `list --human` no longer drop issues whose parent falls outside the matched set — the default closed/cancelled filter, `--status`/`--type`/`--parent`, or a `--human` page. Such an issue is promoted to a display root, so each matched id renders exactly once, its matching descendants stay nested under it, and no non-matching ancestor is invented to reach it.
 - `list --tree`/`--human` title truncation now cuts on grapheme-cluster boundaries instead of raw bytes, so Vietnamese NFC/NFD titles, variation selectors, skin-tone modifiers and ZWJ emoji are no longer split into invalid UTF-8. Stored titles are untouched; bytes that are already invalid are repaired with U+FFFD at render time only. The human table's suffix column width is clamped to stay positive in deep hierarchies.
 - The grapheme scan behind title truncation now only lets a ZWJ join emoji. A title built from plain text interleaved with U+200D used to cluster into one indivisible run and so slipped past the 45-column limit whole — it is truncated like any other text, while `👨‍👩‍👧`, `🏳️‍🌈` and `🧑🏽‍🤝‍🧑🏾` still render as single clusters and flag pairs (`🇻🇳`) are never split. The pass keeps no per-cluster allocation and stops at the cut instead of indexing the whole string.
