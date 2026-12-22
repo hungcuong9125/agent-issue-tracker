@@ -251,6 +251,12 @@ project that isn't yours.
 If no prefix is set, one is inferred from the directory name. The prefix can be
 changed later with `init --prefix` — existing IDs are re-keyed
 automatically, each keeping its own suffix.
+
+Two errors mean this copy of `ait` is older than the database: `needs a newer
+ait` in the message, or the code `schema_too_new`. The command changed nothing.
+Do not work around it or edit the database: tell the user to run
+`ait self-update` or install the current release, then retry.
+
 In a git repository, `init` also ensures `.ait/` is in `.gitignore`; outside
 one, its output carries a `note` saying that step was skipped.
 

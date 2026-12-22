@@ -248,7 +248,8 @@ deleted child's number is not reused. Only `init --prefix` changes existing IDs.
 By default all commands return JSON — compact and token-efficient for agents.
 Data goes to stdout; failures are a JSON `{"error": {"code", "message"}}`
 envelope on **stderr** with a non-zero exit code (64 for usage errors, 65 for
-conflicts/validation, 1 for uninitialised), so pipelines and `$(...)`
+conflicts/validation, 1 for uninitialised
+or `schema_too_new`), so pipelines and `$(...)`
 captures never ingest an error as data. Same contract as `ant`.
 
 - `--long` adds all fields (description, timestamps, claimed_by, etc.)
@@ -294,6 +295,12 @@ with the Lead or Human before initialising a project that isn't yours.
 If no prefix is set, one is inferred from the directory name. The prefix can be
 changed later with `init --prefix` — existing IDs are re-keyed
 automatically, each keeping its own suffix.
+
+Two errors mean this copy of `ait` is older than the database: `needs a newer
+ait` in the message, or the code `schema_too_new`. The command changed nothing.
+Do not work around it or edit the database: report that `ait` must
+be updated (`ait self-update` or the current release), then retry.
+
 In a git repository, `init` also ensures `.ait/` is in `.gitignore`; outside
 one, its output carries a `note` saying that step was skipped.
 

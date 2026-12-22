@@ -230,6 +230,52 @@ var migrations = []migration{
 			return nil
 		},
 	},
+	{
+		version:     6,
+		description: "protect assigned issue IDs from older binaries",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			// Repeatable. Rebuilding the issues table drops its triggers, so a
+			// later step that does so must create them again.
+			const abort = ` BEGIN SELECT RAISE(ABORT, 'this database needs a newer ait: this version would change or reuse existing issue IDs, so the command was stopped. Run "ait self-update" or install the current release, then retry'); END;`
+			const suffix = `CAST(substr(NEW.public_id, length(rtrim(NEW.public_id, '0123456789')) + 1) AS INTEGER)`
+			statements := []string{
+				// An older binary may have added children since step 5.
+				`UPDATE issues SET last_child_suffix = MAX(last_child_suffix, COALESCE((
+					SELECT MAX(CAST(substr(c.public_id, length(rtrim(c.public_id, '0123456789')) + 1) AS INTEGER))
+					FROM issues c
+					WHERE c.parent_id = issues.id
+				), 0));`,
+				`CREATE TRIGGER IF NOT EXISTS issue_id_permanent BEFORE UPDATE OF public_id ON issues
+				 WHEN OLD.public_id != '' AND NEW.public_id IS NOT OLD.public_id` + abort,
+				`CREATE TRIGGER IF NOT EXISTS issue_id_not_reissued BEFORE UPDATE OF public_id ON issues
+				 WHEN COALESCE(OLD.public_id, '') = ''
+				  AND ` + suffix + ` <= (SELECT last_child_suffix FROM issues WHERE id = NEW.parent_id)` + abort,
+				`CREATE TRIGGER IF NOT EXISTS issue_id_counted AFTER UPDATE OF public_id ON issues
+				 WHEN NEW.public_id != '' AND NEW.parent_id IS NOT NULL
+				 BEGIN
+					UPDATE issues SET last_child_suffix = MAX(last_child_suffix, ` + suffix + `) WHERE id = NEW.parent_id;
+				 END;`,
+				`CREATE TRIGGER IF NOT EXISTS project_prefix_guarded BEFORE UPDATE OF prefix ON project_config
+				 WHEN NEW.prefix IS NOT OLD.prefix` + abort,
+				reserveLegacyUpgradeTable,
+			}
+			for _, stmt := range statements {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return fmt.Errorf("migration 6: %w", err)
+				}
+			}
+			return nil
+		},
+	},
+}
+
+// reserveLegacyUpgradeTable occupies the name older binaries create first when
+// converting a legacy database. One that waited for the lock while a newer
+// binary converted it then fails instead of converting twice, which loses IDs.
+const reserveLegacyUpgradeTable = `CREATE VIEW IF NOT EXISTS issues_v2 AS SELECT 'reserved: already upgraded' AS note;`
+
+func latestSchemaVersion() int {
+	return migrations[len(migrations)-1].version
 }
 
 // issuesTableContains probes the stored CREATE TABLE text of issues, which
@@ -245,7 +291,8 @@ func issuesTableContains(fragment string) func(context.Context, *sql.Tx) (bool, 
 }
 
 // currentSchemaVersion returns the version recorded in schema_version,
-// or 0 if the table does not exist or has no row yet.
+// or 0 if the table does not exist or has no row yet. A version this binary
+// does not know is an error, so no caller can go on to touch the database.
 func currentSchemaVersion(ctx context.Context, db querier) (int, error) {
 	if !tableExists(ctx, db, "schema_version") {
 		// If the issues table already exists, this is a pre-migration
@@ -262,6 +309,14 @@ func currentSchemaVersion(ctx context.Context, db querier) (int, error) {
 			return 0, nil
 		}
 		return 0, err
+	}
+	if latest := latestSchemaVersion(); version > latest {
+		return 0, &CLIError{
+			Code: "schema_too_new",
+			Message: fmt.Sprintf("this database has schema version %d, but this ait only understands up to %d; nothing was changed. "+
+				"Run 'ait self-update' or install the current release, then retry", version, latest),
+			ExitCode: 1,
+		}
 	}
 	return version, nil
 }

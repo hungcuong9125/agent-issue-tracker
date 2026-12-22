@@ -367,6 +367,13 @@ The database schema is managed through a forward-only migration system. Each mig
 
 This means you can update the `ait` binary and your existing database will be upgraded transparently — no manual steps required. The current schema version is visible via `ait config`.
 
+Upgrade every copy of `ait` that uses the same database. The database itself protects issue IDs from older binaries (v1.15.0 and before), which renumbered children:
+
+- An older binary keeps working as long as its command would not change or reuse an ID. Otherwise, typically as soon as a child has been deleted, it stops with `this database needs a newer ait: this version would change or reuse existing issue IDs, so the command was stopped`. Nothing is changed. Once this happens at startup, every command of that binary stops the same way.
+- From this version on, a binary that meets a database newer than it understands refuses every command with the error code `schema_too_new` (exit code 1) and leaves the database untouched.
+
+In both cases, run `ait self-update` or install the current release, then retry.
+
 ## Local Storage
 
 The tool uses SQLite and creates a local database at `.ait/ait.db` in the current git repository root (or the current directory if no git root is found). The first time it creates that directory inside a git repository, it adds `.ait/` to the project's `.gitignore` so the database isn't committed. It only does this for the default location, and it never touches an entry you've already added or removed yourself.

@@ -87,6 +87,11 @@ func Open(ctx context.Context, dbPath string) (*App, error) {
 		db.SetMaxOpenConns(1)
 	}
 
+	// Before the first statement that could write, the journal mode included.
+	if _, err := currentSchemaVersion(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL;`); err != nil {
 		db.Close()
 		return nil, err
@@ -776,6 +781,7 @@ func migrateLegacySchema(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE issues_v2 RENAME TO issues;`,
 		`ALTER TABLE issue_dependencies_v2 RENAME TO issue_dependencies;`,
 		`ALTER TABLE issue_notes_v2 RENAME TO issue_notes;`,
+		reserveLegacyUpgradeTable,
 	}
 
 	for _, stmt := range cleanupStatements {
@@ -1246,7 +1252,7 @@ func (a *App) allDescendantsTerminal(ctx context.Context, parentID int64) (bool,
 }
 
 // assignPublicID numbers one issue. A child takes the next suffix its parent
-// has never issued, so a deleted child's ID is not handed to a later one.
+// has never issued; the issue_id_counted trigger records it as issued.
 func (a *App) assignPublicID(ctx context.Context, prefix string, id int64, parentID any) error {
 	var publicID string
 	if parentID == nil {
@@ -1255,23 +1261,14 @@ func (a *App) assignPublicID(ctx context.Context, prefix string, id int64, paren
 			return err
 		}
 	} else {
-		// The live siblings are consulted too: a binary older than migration 5
-		// sharing this database adds children without raising the counter.
 		var parentPublicID string
-		var suffix int64
+		var highest int64
 		if err := a.q.QueryRowContext(ctx,
-			`UPDATE issues SET last_child_suffix = 1 + MAX(last_child_suffix, COALESCE((
-				SELECT MAX(CAST(substr(c.public_id, length(rtrim(c.public_id, '0123456789')) + 1) AS INTEGER))
-				FROM issues c
-				WHERE c.parent_id = issues.id
-			), 0))
-			 WHERE id = ?
-			 RETURNING public_id, last_child_suffix`,
-			parentID,
-		).Scan(&parentPublicID, &suffix); err != nil {
+			`SELECT public_id, last_child_suffix FROM issues WHERE id = ?`, parentID,
+		).Scan(&parentPublicID, &highest); err != nil {
 			return err
 		}
-		publicID = fmt.Sprintf("%s.%d", parentPublicID, suffix)
+		publicID = fmt.Sprintf("%s.%d", parentPublicID, highest+1)
 	}
 
 	_, err := a.q.ExecContext(ctx, `UPDATE issues SET public_id = ? WHERE id = ?`, publicID, id)
@@ -1323,8 +1320,53 @@ func (a *App) assignMissingPublicIDs(ctx context.Context, prefix string) (int, e
 	return len(pending), nil
 }
 
-// rekeyPublicIDs moves every issue under the given prefix, keeping its suffix
-// path, and returns the number of issues whose public_id actually changed.
+// rekey stores a new prefix and moves every issue under it. It is the one place
+// that may change assigned IDs, so it lifts the triggers of migration 6 for the
+// duration of the caller's transaction, which other processes never observe.
+func (a *App) rekey(ctx context.Context, newPrefix string) (prefix string, rekeyed int, err error) {
+	rows, err := a.q.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name`)
+	if err != nil {
+		return "", 0, err
+	}
+	defer rows.Close()
+	var names, definitions []string
+	for rows.Next() {
+		var name, definition string
+		if err := rows.Scan(&name, &definition); err != nil {
+			return "", 0, err
+		}
+		names = append(names, name)
+		definitions = append(definitions, definition)
+	}
+	if err := rows.Err(); err != nil {
+		return "", 0, err
+	}
+	rows.Close()
+
+	for _, name := range names {
+		if _, err := a.q.ExecContext(ctx, `DROP TRIGGER "`+name+`"`); err != nil {
+			return "", 0, err
+		}
+	}
+	if prefix, err = a.setProjectPrefix(ctx, newPrefix); err != nil {
+		return "", 0, err
+	}
+	if rekeyed, err = a.rekeyPublicIDs(ctx, prefix); err != nil {
+		return "", 0, err
+	}
+	for _, definition := range definitions {
+		if _, err := a.q.ExecContext(ctx, definition); err != nil {
+			return "", 0, err
+		}
+	}
+
+	assigned, err := a.assignMissingPublicIDs(ctx, prefix)
+	return prefix, rekeyed + assigned, err
+}
+
+// rekeyPublicIDs gives every issue its ID under the prefix, keeping the suffix
+// path, and returns how many changed. An issue whose ID would clash is left
+// without one.
 func (a *App) rekeyPublicIDs(ctx context.Context, prefix string) (int, error) {
 	rows, err := a.q.QueryContext(ctx,
 		`WITH RECURSIVE tree(id, root_id) AS (
@@ -1375,7 +1417,7 @@ func (a *App) rekeyPublicIDs(ctx context.Context, prefix string) (int, error) {
 	rekeyed := 0
 	for _, c := range changes {
 		// Siblings left under two prefixes by an older binary can share a
-		// suffix; the second one is numbered afresh below.
+		// suffix; the second one is numbered afresh by the caller.
 		var publicID any
 		if !taken[c.publicID] {
 			taken[c.publicID] = true
@@ -1386,7 +1428,5 @@ func (a *App) rekeyPublicIDs(ctx context.Context, prefix string) (int, error) {
 			return 0, err
 		}
 	}
-
-	assigned, err := a.assignMissingPublicIDs(ctx, prefix)
-	return rekeyed + assigned, err
+	return rekeyed, nil
 }

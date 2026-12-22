@@ -65,10 +65,7 @@ func (a *App) runInit(ctx context.Context, args []string) error {
 			resolved, err = tx.ensureProjectPrefix(ctx)
 			return err
 		}
-		if resolved, err = tx.setProjectPrefix(ctx, *prefix); err != nil {
-			return err
-		}
-		rekeyed, err = tx.rekeyPublicIDs(ctx, resolved)
+		resolved, rekeyed, err = tx.rekey(ctx, *prefix)
 		return err
 	}); err != nil {
 		return err
@@ -154,11 +151,13 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 	if strings.TrimSpace(*title) == "" {
 		return &CLIError{Code: "validation", Message: "title is required", ExitCode: 65}
 	}
-	resolved, err := ResolveDescription(*description)
-	if err != nil {
-		return err
+	if !*human {
+		resolved, err := ResolveDescription(*description)
+		if err != nil {
+			return err
+		}
+		*description = resolved
 	}
-	*description = resolved
 	if err := ValidateIssueType(*issueType); err != nil {
 		return err
 	}
@@ -184,7 +183,7 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 	}
 
 	var internalID int64
-	err = a.withTx(ctx, func(tx *App) error {
+	err := a.withTx(ctx, func(tx *App) error {
 		prefix, err := tx.ensureProjectPrefix(ctx)
 		if err != nil {
 			return err

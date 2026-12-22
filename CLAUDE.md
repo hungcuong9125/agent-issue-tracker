@@ -64,7 +64,7 @@ claude/                     Skills and agent docs for Claude Code integration
 
 ## Schema Migrations
 
-Five numbered migrations (baseline, claim fields, initiative type, flush history tables, highest child suffix). Append-only, one transaction per step, which also records the version. Also handles legacy TEXT-ID schema upgrade.
+Six numbered migrations (baseline, claim fields, initiative type, flush history tables, highest child suffix, ID protection triggers). Append-only, one transaction per step, which also records the version. Also handles legacy TEXT-ID schema upgrade. A database with a newer version than the binary knows is refused untouched (`schema_too_new`). A step that rebuilds `issues` or `project_config` must recreate the step 6 triggers.
 
 ## Status
 

@@ -147,7 +147,8 @@ Flags:
   --type <task|epic|initiative>  Issue type (default: task)
   --parent <id>          Parent issue ID (tasks and epics)
   --priority <P0-P4>     Priority level (default: P2)
-  --human                Open $EDITOR for title and description (like git commit)
+  --human                Open $EDITOR for title and description; every line you
+                         write is kept, including ones starting with #
   --long                 Return the full Issue record instead of a slim ref
 
 Examples:

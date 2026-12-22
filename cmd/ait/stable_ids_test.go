@@ -242,7 +242,7 @@ func TestSiblingTimestampsOutOfOrderStillOpen(t *testing.T) {
 // TestRekeyKeepsSuffixPaths covers gaps, depth, and the siblings under two
 // prefixes that a create racing an old binary's re-key could leave behind.
 func TestRekeyKeepsSuffixPaths(t *testing.T) {
-	a, raw, _ := fileApp(t)
+	a, raw, dbPath := fileApp(t)
 	epic := createIssue(t, a, "--title", "E", "--type", "epic")
 	gone := createIssue(t, a, "--title", "A", "--parent", epic)
 	second := createIssue(t, a, "--title", "B", "--parent", epic)
@@ -258,7 +258,9 @@ func TestRekeyKeepsSuffixPaths(t *testing.T) {
 		}
 	}
 
+	downgradeToV4(t, raw)
 	rawExec(t, raw, `UPDATE issues SET public_id = ? WHERE title = 'B'`, "old"+strings.TrimPrefix(third, "aud"))
+	a = openFile(t, dbPath)
 	runJSONCommand[map[string]any](t, a, []string{"init", "--prefix", "last"}, nil)
 	if n := rawCount(t, raw, `SELECT COUNT(DISTINCT public_id) FROM issues WHERE public_id LIKE 'last-%'`); n != 4 {
 		t.Fatalf("%d of 4 issues have their own id under the new prefix", n)
@@ -296,6 +298,54 @@ func TestParallelProcessesCreateDistinctChildren(t *testing.T) {
 	}
 }
 
+// legacyDatabase creates a file database with the original TEXT ids.
+func legacyDatabase(t *testing.T) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for _, stmt := range []string{
+		// Switching to WAL can itself report a lock; that is not under test.
+		`PRAGMA journal_mode = WAL`,
+		`CREATE TABLE issues (id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, parent_id TEXT NULL,
+			priority TEXT NOT NULL DEFAULT 'P2', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+			closed_at TEXT NULL)`,
+		`CREATE TABLE issue_dependencies (blocked_id TEXT NOT NULL, blocker_id TEXT NOT NULL,
+			created_at TEXT NOT NULL, PRIMARY KEY (blocked_id, blocker_id))`,
+		`CREATE TABLE issue_notes (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, body TEXT NOT NULL,
+			created_at TEXT NOT NULL)`,
+		`INSERT INTO issues (id, type, title, status, parent_id, created_at, updated_at) VALUES
+			('old-epic', 'epic', 'E', 'open', NULL, '2026-03-01T10:00:00Z', '2026-03-01T10:00:00Z'),
+			('old-b', 'task', 'B', 'open', 'old-epic', '2026-03-01T10:02:00Z', '2026-03-01T10:02:00Z'),
+			('old-a', 'task', 'A', 'open', 'old-epic', '2026-03-01T10:01:00Z', '2026-03-01T10:01:00Z')`,
+	} {
+		rawExec(t, raw, stmt)
+	}
+	return dbPath
+}
+
+// downgradeToV4 turns a database back into what v1.15.0 left behind.
+func downgradeToV4(t *testing.T, raw *sql.DB) {
+	t.Helper()
+	version := rawCount(t, raw, `SELECT version FROM schema_version`)
+	if version > 5 {
+		for _, stmt := range []string{
+			`DROP TRIGGER issue_id_permanent`, `DROP TRIGGER issue_id_not_reissued`, `DROP TRIGGER issue_id_counted`,
+			`DROP TRIGGER project_prefix_guarded`, `DROP VIEW issues_v2`,
+		} {
+			rawExec(t, raw, stmt)
+		}
+	}
+	if version > 4 {
+		rawExec(t, raw, `ALTER TABLE issues DROP COLUMN last_child_suffix`)
+		rawExec(t, raw, `UPDATE schema_version SET version = 4`)
+	}
+}
+
 func TestParallelProcessesUpgradeOnce(t *testing.T) {
 	commands := make([][]string, 8)
 	for i := range commands {
@@ -307,10 +357,7 @@ func TestParallelProcessesUpgradeOnce(t *testing.T) {
 		epic := createIssue(t, a, "--title", "E", "--type", "epic")
 		child := createIssue(t, a, "--title", "A", "--parent", epic)
 		a.Close()
-		if rawCount(t, raw, `SELECT version FROM schema_version`) > 4 {
-			rawExec(t, raw, `ALTER TABLE issues DROP COLUMN last_child_suffix`)
-			rawExec(t, raw, `UPDATE schema_version SET version = 4`)
-		}
+		downgradeToV4(t, raw)
 		runProcesses(t, dbPath, commands)
 		if got := titleOf(t, openFile(t, dbPath), child); got != "A" {
 			t.Fatalf("%s resolves to %q after the upgrade, want A", child, got)
@@ -318,31 +365,7 @@ func TestParallelProcessesUpgradeOnce(t *testing.T) {
 	})
 
 	t.Run("legacy text ids", func(t *testing.T) {
-		dbPath := filepath.Join(t.TempDir(), "legacy.db")
-		raw, err := sql.Open("sqlite", dbPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer raw.Close()
-		for _, stmt := range []string{
-			// Switching to WAL can itself report a lock; that is not under test.
-			`PRAGMA journal_mode = WAL`,
-			`CREATE TABLE issues (id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
-				description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, parent_id TEXT NULL,
-				priority TEXT NOT NULL DEFAULT 'P2', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-				closed_at TEXT NULL)`,
-			`CREATE TABLE issue_dependencies (blocked_id TEXT NOT NULL, blocker_id TEXT NOT NULL,
-				created_at TEXT NOT NULL, PRIMARY KEY (blocked_id, blocker_id))`,
-			`CREATE TABLE issue_notes (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, body TEXT NOT NULL,
-				created_at TEXT NOT NULL)`,
-			`INSERT INTO issues (id, type, title, status, parent_id, created_at, updated_at) VALUES
-				('old-epic', 'epic', 'E', 'open', NULL, '2026-03-01T10:00:00Z', '2026-03-01T10:00:00Z'),
-				('old-b', 'task', 'B', 'open', 'old-epic', '2026-03-01T10:02:00Z', '2026-03-01T10:02:00Z'),
-				('old-a', 'task', 'A', 'open', 'old-epic', '2026-03-01T10:01:00Z', '2026-03-01T10:01:00Z')`,
-		} {
-			rawExec(t, raw, stmt)
-		}
-
+		dbPath := legacyDatabase(t)
 		runProcesses(t, dbPath, commands)
 		a := openFile(t, dbPath)
 		for legacyID, title := range map[string]string{"old-epic": "E", "old-a": "A", "old-b": "B"} {
@@ -436,14 +459,35 @@ func TestHumanEditsKeepHeadingsAndDropHelp(t *testing.T) {
 		})
 	}
 
-	t.Run("create", func(t *testing.T) {
+	for name, tc := range map[string]struct{ script, title, description string }{
+		"help below":        {`{ printf 'Made\n\nIntro\n\n## Acceptance\n# one\n#\n'; cat "$1"; } > "$1.n" && mv "$1.n" "$1"`, "Made", "Intro\n\n## Acceptance\n# one\n#"},
+		"help above":        {`printf '# Made\n\n## Acceptance\n' >> "$1"`, "# Made", "## Acceptance"},
+		"help erased":       {`printf '# Made\nsecond\n\nthird\n' > "$1"`, "# Made", "second\n\nthird"},
+		"starts with an at": {`printf 'Made\n\n@someone please look\n' > "$1"`, "Made", "@someone please look"},
+	} {
+		t.Run("create/"+name, func(t *testing.T) {
+			testApp(t, func(ctx context.Context, a *ait.App) {
+				scriptEditor(t, tc.script)
+				var created ait.Issue
+				runJSONCommand(t, a, []string{"create", "--human", "--long"}, &created)
+				if created.Title != tc.title || created.Description != tc.description {
+					t.Fatalf("got %q / %q, want %q / %q", created.Title, created.Description, tc.title, tc.description)
+				}
+
+				scriptEditor(t, `:`)
+				var updated ait.Issue
+				runJSONCommand(t, a, []string{"update", created.ID, "--human", "--priority", "P0", "--long"}, &updated)
+				if updated.Title != tc.title || updated.Description != tc.description {
+					t.Fatalf("round trip gave %q / %q", updated.Title, updated.Description)
+				}
+			})
+		})
+	}
+
+	t.Run("create/untouched template aborts", func(t *testing.T) {
 		testApp(t, func(ctx context.Context, a *ait.App) {
-			scriptEditor(t, `{ printf 'Made\n\nbody\n'; cat "$1"; } > "$1.n" && mv "$1.n" "$1"`)
-			var created ait.Issue
-			runJSONCommand(t, a, []string{"create", "--human", "--long"}, &created)
-			if created.Title != "Made" || created.Description != "body" {
-				t.Fatalf("got %q / %q, want Made / body", created.Title, created.Description)
-			}
+			scriptEditor(t, `:`)
+			expectCLIError(t, runExpectError(t, a, []string{"create", "--human"}), "validation", 1)
 		})
 	})
 }

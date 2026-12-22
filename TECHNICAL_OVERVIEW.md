@@ -144,6 +144,10 @@ Primary commands implemented in [internal/ait/app.go](/Users/billy/Documents/cod
   - `3`: add `initiative` issue type (table rebuild to update CHECK constraint)
   - `4`: add `flush_history` and `flush_history_items` tables for flush history
   - `5`: add `issues.last_child_suffix`, seeded from the highest existing child suffix
+  - `6`: protect assigned IDs with triggers, and reserve the name `issues_v2`
+- Step 6 exists for binaries up to v1.15.0, which never check for a newer schema. Its triggers reject changing an assigned `public_id`, issuing a child suffix at or below `last_child_suffix`, and changing the stored prefix; another trigger raises `last_child_suffix` when a child is numbered. `init --prefix` lifts the triggers inside its own transaction (`rekey()`). The `issues_v2` view makes an older binary that waited out a legacy conversion fail instead of converting a second time.
+- A later step that rebuilds `issues` or `project_config` must create the step 6 triggers again: dropping a table drops them.
+- `currentSchemaVersion()` returns `schema_too_new` for a version above the last known step. `Open()` calls it before its first write.
 - The app also detects a pre-migration legacy schema where `issues.id` was TEXT and upgrades it in place to integer primary keys plus `legacy_id`/`public_id`.
 
 ## Authorization / Coordination Model
@@ -168,6 +172,7 @@ There is no user authentication or role system. Coordination is lightweight and 
   - claim/unclaim behavior
   - export and flush semantics
   - migration idempotency and legacy schema upgrade
+  - older binaries on an upgraded database: set `AIT_OLD_BUILDS` to a PATH-style list of `ait` binaries to run the tests in `cmd/ait/old_binaries_test.go` that need real ones (skipped otherwise)
 - Run: `go test ./...`
 
 ## Local Development
