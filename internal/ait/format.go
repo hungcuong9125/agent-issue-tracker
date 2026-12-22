@@ -7,10 +7,11 @@ import (
 )
 
 func truncateTitle(s string, max int) string {
-	if len(s) <= max {
+	runes := []rune(s) // cutting bytes split accented letters and cut such titles short
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max-1] + "…"
+	return string(runes[:max-1]) + "…"
 }
 
 type groupedIssues struct {
