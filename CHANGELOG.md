@@ -20,10 +20,11 @@ This fork is now upstream v1.20.4 plus the additions listed here. It used to be 
 ### Added
 - `ait` finds the main checkout's `.ait/ait.db` when run inside a linked git worktree, instead of reporting the project uninitialised. A stale or unverifiable worktree pointer, a submodule, and a worktree of a bare repository keep the directory they are in.
 - `--limit`, `--offset` and `--sort` on `list` and `search`, released in this fork's v1.15.0, carry over unchanged.
+- `ait update <id> --description=` (or `--description ""`) clears the description, as in earlier builds of this fork. This is a fork addition: upstream always refuses it, to stop an agent wiping a body by accident, but programs built on `ait` need it when a person empties the text. Inside an agent session (`CLAUDE_CODE_SESSION_ID` is set) it is still refused.
 
 ### Changed
 For people coming from an earlier build of this fork's master. This is how upstream v1.20.4 works:
-- An empty description is refused. `update --description ""` and clearing the text in `update --human` used to empty it.
+- Inside an agent session, `update --description ""` is refused. Clearing the text in `update --human` is refused everywhere, as is a description read from an empty file. All of these used to empty it.
 - `update` refuses a description under half the length of the old one without `--force`. When `CLAUDE_CODE_SESSION_ID` is set, changing a title or description, and closing with a note, need a recent `ait show` in the same session.
 - `update` no longer rejects a blank title. `--title "   "` erases the title, and `--title ""` together with other flags is ignored without a message. `create` still requires a title.
 - `create --human` reads a description that starts with `@` as a file name, and a description of just `-` as standard input.

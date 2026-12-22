@@ -74,7 +74,7 @@ Upstream is `ohnotnow/agent-issue-tracker`. [FORK.md](FORK.md) lists every diffe
 - `close --cascade` recursively closes subtrees, skipping already-terminal issues.
 - Notes and dependencies use `ON DELETE CASCADE`.
 - `show` stamps the issue with `CLAUDE_CODE_SESSION_ID` and the time. `update` (title/description/--human) and `close`/`cancel --note` refuse unless the same session showed the issue within `ShownWindow` (one hour); no session id means no check. Override with `--dangerously-skip-read-check`.
-- `update` refuses an empty description, and one under half the existing length without `--force`.
+- `update` refuses an empty description (fork: outside an agent session a literal `--description ""` clears it), and one under half the existing length without `--force`.
 - FlagSet-based commands parse through `parseFlags`, which refuses leftover positional arguments (the flag package stops at the first one and would silently drop later flags).
 
 ## Testing Conventions

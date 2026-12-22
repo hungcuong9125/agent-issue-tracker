@@ -596,11 +596,15 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 		}
 	})
 
-	if *human && (*title != "" || *description != "") {
+	// Fork: other programs clear a description with --description=. Inside an
+	// agent session an empty value is still refused as a likely accident.
+	clearDescription := descriptionRequested && *description == "" && currentSessionID() == ""
+
+	if *human && (*title != "" || *description != "" || clearDescription) {
 		return &CLIError{Code: "usage", Message: "--human cannot be combined with --title or --description", ExitCode: 64}
 	}
 
-	if descriptionRequested {
+	if descriptionRequested && !clearDescription {
 		resolved, err := ResolveDescription(*description)
 		if err != nil {
 			return err
@@ -682,7 +686,7 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 		sets = append(sets, "title = ?")
 		params = append(params, strings.TrimSpace(*title))
 	}
-	if *description != "" {
+	if *description != "" || clearDescription {
 		sets = append(sets, "description = ?")
 		params = append(params, strings.TrimSpace(*description))
 	}

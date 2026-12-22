@@ -3859,6 +3859,7 @@ func TestDeletingHighestChildDoesNotFreeItsNumber(t *testing.T) {
 }
 
 func TestUpdateRefusesEmptyDescription(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-a") // fork: outside a session "" clears
 	testApp(t, func(ctx context.Context, a *ait.App) {
 		var created ait.IssueRef
 		runJSONCommand(t, a, []string{"create", "--title", "Keep me", "--description", "precious body"}, &created)

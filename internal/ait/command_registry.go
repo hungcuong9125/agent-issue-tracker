@@ -296,7 +296,8 @@ By default, returns a slim ref. Use --long to get the full Issue record back.
 
 Flags:
   --title <text>         New title
-  --description <text>   New description (@file reads a file, - reads stdin)
+  --description <text>   New description (@file reads a file, - reads stdin);
+                         "" clears it, except in an agent session
   --status <status>      New status (open, in_progress, closed, cancelled)
   --priority <P0-P4>     New priority
   --parent <id>          Move the issue (and its children) under a new parent;

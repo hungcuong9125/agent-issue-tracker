@@ -227,7 +227,7 @@ Without either, the value is used as a literal string as before.
 
 Both guards exist because an agent once wiped an issue body by piping an empty heredoc into an update, and another sent a diff where the whole text was expected.
 
-- `update --description ""` (or `@file` on an empty file) is refused rather than blanking the body.
+- Inside an agent session (`CLAUDE_CODE_SESSION_ID` is set), `update --description ""` is refused rather than blanking the body. Anywhere else it clears the description. An empty `@file` or standard input, or a value of only spaces, is refused everywhere.
 - A new description less than half the length of the existing one is refused with a `shrink` error, unless you pass `--force`. Growing a description is never questioned. Bodies under 200 characters are exempt.
 - When `CLAUDE_CODE_SESSION_ID` is set (Claude Code sets it for every command an agent runs), `show` records the session and time against the issue. `update --title/--description/--human` and `close`/`cancel --note` then refuse with an `unread` error unless that session ran `show` on the issue within the last hour. The error says which it was: never shown, shown by another session, or shown too long ago. A plain terminal has no session id, so humans are never checked. The override is deliberately long:
 
