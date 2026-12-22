@@ -15,16 +15,17 @@ This fork is now upstream v1.20.4 plus the additions listed here. It used to be 
 - The database schema is now exactly upstream's. A database last used by an earlier build of this fork (schema 5 or 6 there) is converted when this build first opens it, in one transaction that either completes or leaves the file as it was. Issues, notes, dependencies, claims, flush history and IDs do not change, and numbers of deleted children are still not reused. An unmodified upstream v1.20.4 can use the converted database.
 - Open such a database with this build before any upstream build. Upstream v1.20.4 mistakes the fork's migrations for its own and then fails on `create --parent`, `update --parent` and others. Opening it with this build repairs that as well.
 - Replace every copy of `ait` that shares a database. The fork's last build before this one (schema 6) refuses a converted database with `schema_too_new`. Fork builds from before schema 5, such as the released v1.15.0, and upstream v1.16.0 and older open it and renumber children after a delete; the triggers that stopped them are gone, because they also blocked moving issues and `init --prefix` in upstream's builds.
+- Inside a linked git worktree, a database in the worktree itself (`<worktree>/.ait/ait.db`) is not read; the main checkout's is. Earlier builds of this fork's master already did this, but the fork's released v1.15.0 and upstream use the worktree's own. Its issues are not moved or deleted: reach them with `ait --db <worktree>/.ait/ait.db list`.
 
 ### Added
 - `ait` finds the main checkout's `.ait/ait.db` when run inside a linked git worktree, instead of reporting the project uninitialised. A stale or unverifiable worktree pointer, a submodule, and a worktree of a bare repository keep the directory they are in.
 - `--limit`, `--offset` and `--sort` on `list` and `search`, released in this fork's v1.15.0, carry over unchanged.
 
 ### Changed
-Only for people coming from a build of this fork's master; upstream has always worked this way:
+For people coming from an earlier build of this fork's master. This is how upstream v1.20.4 works:
 - An empty description is refused. `update --description ""` and clearing the text in `update --human` used to empty it.
 - `update` refuses a description under half the length of the old one without `--force`. When `CLAUDE_CODE_SESSION_ID` is set, changing a title or description, and closing with a note, need a recent `ait show` in the same session.
-- `update --title ""` is no longer an error when other fields are given (the title stays), and a title of only spaces is stored empty.
+- `update` no longer rejects a blank title. `--title "   "` erases the title, and `--title ""` together with other flags is ignored without a message. `create` still requires a title.
 - `create --human` reads a description that starts with `@` as a file name, and a description of just `-` as standard input.
 - `flush`, `delete --cascade` and `close --cascade` are no longer a single transaction. If one is killed part-way, run it again; a repeated `flush` can appear twice in `ait log`.
 - Two `dep add` commands run at the same instant in opposite directions can both succeed and leave a cycle. Undo it with `dep remove`.

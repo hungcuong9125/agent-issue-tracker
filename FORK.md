@@ -5,7 +5,7 @@
 ## What it adds
 
 - **Pagination and sorting.** `list` and `search` take `--limit <n>`, `--offset <n>` and `--sort oldest|newest`. With `--limit`, the JSON response also has `total_count` and `has_more`; without it the response is upstream's. `--offset` needs `--limit`, and `list --tree` refuses both because a page would break the hierarchy.
-- **One database per repository, worktrees included.** Inside a linked git worktree, `ait` uses the main checkout's `.ait/ait.db`. Upstream looks in the worktree itself and reports it uninitialised. A stale or unverifiable worktree pointer, a submodule, and a worktree of a bare repository are treated as upstream treats them. A database an upstream binary created inside a worktree is not read; reach it with `--db`.
+- **One database per repository, worktrees included.** Inside a linked git worktree, `ait` uses the main checkout's `.ait/ait.db`. Upstream looks in the worktree itself and reports it uninitialised. A stale or unverifiable worktree pointer, a submodule, and a worktree of a bare repository are treated as upstream treats them. A database that sits in the worktree itself is not read; reach it with `--db <worktree>/.ait/ait.db`.
 - **Accented titles.** `list --human` and `list --tree` cut long titles by characters. Upstream cuts by bytes, which shortens Vietnamese titles early and can print half a letter.
 - **Conversion of this fork's old databases**, described next.
 
@@ -28,7 +28,13 @@ Build it from this repository (Go 1.21 or later downloads the Go 1.27 it needs b
 go build -o ait ./cmd/ait
 ```
 
-The download links in the README, `go install ...@latest` and `ait self-update` all fetch upstream's build, which has none of the additions above. A build made as shown has no version number, so `self-update` leaves it alone.
+The download links in the README and `go install ...@latest` fetch upstream's build, which has none of the additions above.
+
+What `ait self-update` does depends on how the binary was built:
+
+- **Built as shown above:** it has no version number, so `self-update` does nothing and looks nowhere. Update by building again.
+- **Released from this repository:** the release workflow builds in the version and the address of the repository it runs in, so the binary looks at this fork's releases and updates from them. Until the fork has published a release, the lookup fails with `unexpected status: 404`. The exception is a binary kept in Go's `bin` directory (`~/go/bin`): `self-update` takes it for a `go install` and suggests the command that installs upstream's build. Do not follow that.
+- **Released by upstream:** it looks at upstream's releases and never switches to this fork.
 
 ## Taking an upstream release
 

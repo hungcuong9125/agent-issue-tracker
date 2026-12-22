@@ -6,7 +6,7 @@ It is intended to help an agent turn a plan into structured work, track dependen
 
 Repository: `https://github.com/ohnotnow/agent-issue-tracker`
 
-> **You are reading a fork.** [FORK.md](FORK.md) lists what it adds to upstream v1.20.4, how to install it, and what happens to databases made by its earlier builds. The download links below and `ait self-update` fetch upstream's build.
+> **You are reading a fork.** [FORK.md](FORK.md) lists what it adds to upstream v1.20.4, how to install it, and what happens to databases made by its earlier builds. The download links and the `go install` command below fetch upstream's build.
 
 Sibling projects:
 - [web-ait](https://github.com/ohnotnow/web-ait) — web UI for monitoring agent progress
@@ -503,6 +503,10 @@ checks whether the new release's skills differ from your installed ones (see
 If `ait` was installed via Homebrew or `go install`, self-update declines and
 points you at the right tool. Dev builds (`Version == "dev"`) are also a no-op
 — rebuild from source instead.
+
+A release binary looks for updates in the repository that released it: one released
+from this fork follows this fork's releases, one from upstream follows upstream's.
+[FORK.md](FORK.md#installing-and-updating) has the details.
 
 ## Development
 
