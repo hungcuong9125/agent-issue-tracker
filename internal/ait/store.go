@@ -504,6 +504,9 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 		}
 	}
 
+	if err := convertForkSchema(ctx, db); err != nil {
+		return fmt.Errorf("convert fork schema: %w", err)
+	}
 	if err := runMigrations(ctx, db); err != nil {
 		return err
 	}
