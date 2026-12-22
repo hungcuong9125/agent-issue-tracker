@@ -304,10 +304,18 @@ func (a *App) runList(ctx context.Context, args []string) error {
 	long := fs.Bool("long", false, "")
 	human := fs.Bool("human", false, "")
 	tree := fs.Bool("tree", false, "")
+	var pg page
+	pg.register(fs)
 	fs.SetOutput(io.Discard)
 
 	if helped, err := parseFlags(fs, args, "list"); helped || err != nil {
 		return err
+	}
+	if err := pg.check(fs); err != nil {
+		return err
+	}
+	if *tree && pg.paged {
+		return &CLIError{Code: "usage", Message: "--limit/--offset are not supported with --tree: tree rendering requires the full hierarchy", ExitCode: 64}
 	}
 	if *human && *tree {
 		return &CLIError{Code: "usage", Message: "--human and --tree are mutually exclusive", ExitCode: 64}
@@ -370,8 +378,8 @@ func (a *App) runList(ctx context.Context, args []string) error {
 
 	if *human || *tree {
 		query := fmt.Sprintf(
-			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s ORDER BY i.created_at ASC`,
-			issueSelectColumns("i"), where,
+			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s%s`,
+			issueSelectColumns("i"), where, pg.clause(),
 		)
 		items, err := a.queryIssues(ctx, query, params...)
 		if err != nil {
@@ -396,8 +404,8 @@ func (a *App) runList(ctx context.Context, args []string) error {
 
 	if *long {
 		query := fmt.Sprintf(
-			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s ORDER BY i.created_at ASC`,
-			issueSelectColumns("i"), where,
+			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s%s`,
+			issueSelectColumns("i"), where, pg.clause(),
 		)
 		items, err := a.queryIssues(ctx, query, params...)
 		if err != nil {
@@ -407,12 +415,15 @@ func (a *App) runList(ctx context.Context, args []string) error {
 		if defaultFilterActive {
 			response["hidden_count"] = hiddenCount
 		}
+		if err := pg.addTotals(ctx, a, response, len(items), where, params); err != nil {
+			return err
+		}
 		return PrintJSON(response)
 	}
 
 	query := fmt.Sprintf(
-		`SELECT %s FROM issues i%s ORDER BY i.created_at ASC`,
-		issueRefSelectColumns("i"), where,
+		`SELECT %s FROM issues i%s%s`,
+		issueRefSelectColumns("i"), where, pg.clause(),
 	)
 	items, err := a.queryIssueRefs(ctx, query, params...)
 	if err != nil {
@@ -421,6 +432,9 @@ func (a *App) runList(ctx context.Context, args []string) error {
 	response := map[string]any{"issues": items}
 	if defaultFilterActive {
 		response["hidden_count"] = hiddenCount
+	}
+	if err := pg.addTotals(ctx, a, response, len(items), where, params); err != nil {
+		return err
 	}
 	return PrintJSON(response)
 }
@@ -501,20 +515,23 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 		PrintCommandHelp("search")
 		return nil
 	}
+	pg, args, err := takePageFlags(args)
+	if err != nil {
+		return err
+	}
 	if len(args) != 1 {
 		return &CLIError{Code: "usage", Message: "usage: ait search <keyword>", ExitCode: 64}
 	}
 	needle := "%" + args[0] + "%"
+	where := " WHERE i.title LIKE ? COLLATE NOCASE OR i.description LIKE ? COLLATE NOCASE"
 
 	items, err := a.queryIssues(
 		ctx,
 		fmt.Sprintf(
 			`SELECT %s
 			 FROM issues i
-			 LEFT JOIN issues parent ON parent.id = i.parent_id
-			 WHERE i.title LIKE ? COLLATE NOCASE OR i.description LIKE ? COLLATE NOCASE
-			 ORDER BY i.created_at ASC`,
-			issueSelectColumns("i"),
+			 LEFT JOIN issues parent ON parent.id = i.parent_id%s%s`,
+			issueSelectColumns("i"), where, pg.clause(),
 		),
 		needle,
 		needle,
@@ -523,7 +540,11 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 		return err
 	}
 
-	return PrintJSON(map[string]any{"issues": items})
+	response := map[string]any{"issues": items}
+	if err := pg.addTotals(ctx, a, response, len(items), where, []any{needle, needle}); err != nil {
+		return err
+	}
+	return PrintJSON(response)
 }
 
 func (a *App) runUpdate(ctx context.Context, args []string) error {

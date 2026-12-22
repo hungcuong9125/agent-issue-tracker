@@ -202,14 +202,20 @@ Flags:
   --type <type>        Filter by type (task, epic, initiative)
   --priority <P0-P4>   Filter by priority
   --parent <id>        Filter by parent issue
+  --sort <order>       Creation-time order: oldest (default) or newest
+  --limit <N>          Return at most N issues (must be > 0). The JSON response
+                       then includes total_count (all issues matching the
+                       filters) and has_more. Not available with --tree
+  --offset <N>         Skip the first N issues (requires --limit)
 
 Examples:
   ait list
   ait list --status open --type task
   ait list --all --long
   ait list --tree
+  ait list --sort newest --limit 20 --offset 40
 `,
-			Flags:   []string{"--all", "--long", "--human", "--tree", "--status", "--type", "--priority", "--parent"},
+			Flags:   []string{"--all", "--long", "--human", "--tree", "--status", "--type", "--priority", "--parent", "--sort", "--limit", "--offset"},
 			NeedsDB: true,
 			Run: func(a *App, ctx context.Context, args []string) error {
 				return a.runList(ctx, args)
@@ -219,14 +225,22 @@ Examples:
 			Name:    "search",
 			Summary: "Search issues by text",
 			Args:    "<query>",
-			Help: `Usage: ait search <query>
+			Help: `Usage: ait search <query> [flags]
 
 Search issues by title or description (case-insensitive).
+
+Flags:
+  --sort <order>       Creation-time order: oldest (default) or newest
+  --limit <N>          Return at most N results (must be > 0). The JSON response
+                       then includes total_count and has_more
+  --offset <N>         Skip the first N results (requires --limit)
 
 Examples:
   ait search "auth"
   ait search "database migration"
+  ait search "auth" --limit 20 --offset 20
 `,
+			Flags:   []string{"--sort", "--limit", "--offset"},
 			NeedsDB: true,
 			Run: func(a *App, ctx context.Context, args []string) error {
 				return a.runSearch(ctx, args)

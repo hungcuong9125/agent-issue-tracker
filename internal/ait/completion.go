@@ -215,7 +215,16 @@ _ait() {
                 '--status[Filter by status]:status:(${statuses})' \
                 '--type[Filter by type]:type:(${types})' \
                 '--priority[Filter by priority]:priority:(${priorities})' \
-                '--parent[Filter by parent]:id:_ait_issue_ids'
+                '--parent[Filter by parent]:id:_ait_issue_ids' \
+                '--sort[Creation-time order]:sort:(oldest newest)' \
+                '--limit[Maximum results]:count:' \
+                '--offset[Results to skip]:count:'
+            ;;
+        search)
+            _arguments \
+                '--sort[Creation-time order]:sort:(oldest newest)' \
+                '--limit[Maximum results]:count:' \
+                '--offset[Results to skip]:count:'
             ;;
         create|add)
             _arguments \
