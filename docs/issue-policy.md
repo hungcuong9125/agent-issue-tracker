@@ -1,6 +1,8 @@
 # Issue Policy
 
-`ait` owns the task graph (`framework/README.md`). This file says **when** to
+`ait` owns the task graph; packets store the issue id, never a second graph.
+Use one issue per dispatched task: the Lead owns dispatch claims, and a Peer
+updates and closes only its own issue. This file says **when** to
 create an `initiative`, an `epic`, or a `task` — the decision that otherwise
 gets made subjectively, differently in every project. Command syntax, seat
 permissions, and output contract stay in the `ait` skill and are not repeated

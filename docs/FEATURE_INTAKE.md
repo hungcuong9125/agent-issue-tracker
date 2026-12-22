@@ -19,7 +19,7 @@ carry acceptance; create no repository artifact unless truth or progress must su
 
 Material security, authorization, data, public-contract, migration, external-side-effect,
 runtime-boundary, cross-platform, or performance impact; irreversible state; broad uncertainty;
-weak proof; or restart/handoff. Use an [active ExecPlan](PLANS.md#required-content) before
+weak proof; or restart/handoff. Use an active ExecPlan before
 implementation.
 
 ## Hard Gates
@@ -57,7 +57,7 @@ Be able to state, briefly:
 Lane: tiny | normal | high-risk
 Reason: [material reason]
 Owners: [canonical docs/contracts]
-Plan: [active plan](exec-plans/active/) or none
+Plan: [active plan path] or none
 AIT: initiative [reused <id> | new <id> | n/a] · epic [<id> | n/a] · task <id>
 Validation: [claim-shaped evidence]
 ```
