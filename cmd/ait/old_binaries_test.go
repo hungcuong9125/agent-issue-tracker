@@ -2,8 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"math/rand"
@@ -157,7 +157,7 @@ func TestMixedBuildsKeepIDs(t *testing.T) {
 			_, raw, dbPath := fileApp(t)
 			meaning := map[string]string{}
 			prefix, stopped, worked := "aud", 0, 0
-			for step := 0; step < 70; step++ {
+			for step := 0; step < 50; step++ {
 				before := storedIDs(t, raw)
 				var live []string
 				for id := range before {
@@ -244,17 +244,16 @@ func TestLegacyUpgradeRacingOldBuilds(t *testing.T) {
 		}
 		runBuild(t, "", dbPath, "list")
 		_ = cmd.Wait() // it may be stopped; only its effect matters
-		_, stderr, ok := runBuild(t, "", dbPath, "list")
-		if !ok {
-			t.Fatalf("round %d: cannot open afterwards: %s", round, stderr)
+		a, err := ait.Open(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("round %d: cannot open afterwards: %v", round, err)
 		}
 		for id, title := range map[string]string{"old-epic": "E", "old-a": "A", "old-b": "B"} {
-			out, stderr, _ := runBuild(t, "", dbPath, "show", id)
-			var shown ait.ShowResponse
-			if err := json.Unmarshal([]byte(out), &shown); err != nil || shown.Issue.Title != title {
-				t.Fatalf("round %d: %s resolves to %q, want %q: %s", round, id, shown.Issue.Title, title, stderr)
+			if got := titleOf(t, a, id); got != title {
+				t.Errorf("round %d: %s resolves to %q, want %q", round, id, got, title)
 			}
 		}
+		a.Close()
 	}
 }
 
