@@ -14,13 +14,22 @@ func isHelpRequested(err error) bool {
 	return errors.Is(err, flag.ErrHelp)
 }
 
-// rejectExtraArgs fails when flag parsing stopped at a positional token, so a
-// misordered `flush X --dry-run` cannot silently run with defaults.
-func rejectExtraArgs(fs *flag.FlagSet) error {
-	if fs.NArg() == 0 {
-		return nil
+// parseFlags parses args into fs, printing the command's help when asked
+// (helped is then true). It refuses leftover positional arguments: the flag
+// package stops at the first one, so a stray word would otherwise silently
+// drop every flag after it, and `flush preview --dry-run` really flushed.
+func parseFlags(fs *flag.FlagSet, args []string, command string) (helped bool, err error) {
+	if err := fs.Parse(args); err != nil {
+		if isHelpRequested(err) {
+			PrintCommandHelp(command)
+			return true, nil
+		}
+		return false, &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
 	}
-	return &CLIError{Code: "usage", Message: fmt.Sprintf("unexpected argument %q", fs.Arg(0)), ExitCode: 64}
+	if fs.NArg() > 0 {
+		return false, &CLIError{Code: "usage", Message: fmt.Sprintf("%s: unexpected argument %q", command, fs.Arg(0)), ExitCode: 64}
+	}
+	return false, nil
 }
 
 func (a *App) Run(ctx context.Context, args []string) error {
@@ -41,14 +50,7 @@ func (a *App) runInit(ctx context.Context, args []string) error {
 	prefix := fs.String("prefix", "", "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args); err != nil {
-		if isHelpRequested(err) {
-			PrintCommandHelp("init")
-			return nil
-		}
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args, "init"); helped || err != nil {
 		return err
 	}
 
@@ -56,23 +58,25 @@ func (a *App) runInit(ctx context.Context, args []string) error {
 
 	var (
 		resolved string
-		rekeyed  int
+		err      error
 	)
-	// One transaction, so no issue can be created under the old prefix midway.
-	if err := a.withTx(ctx, func(tx *App) error {
-		var err error
-		if !explicit {
-			resolved, err = tx.ensureProjectPrefix(ctx)
-			return err
-		}
-		resolved, rekeyed, err = tx.rekey(ctx, *prefix)
+
+	if explicit {
+		resolved, err = a.setProjectPrefix(ctx, *prefix)
+	} else {
+		resolved, err = a.ensureProjectPrefix(ctx)
+	}
+	if err != nil {
 		return err
-	}); err != nil {
+	}
+
+	rekeyed, err := syncPublicIDs(ctx, a.db, resolved, explicit)
+	if err != nil {
 		return err
 	}
 
 	var schemaVersion int
-	if err := a.q.QueryRowContext(ctx, `SELECT version FROM schema_version WHERE id = 1`).Scan(&schemaVersion); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT version FROM schema_version WHERE id = 1`).Scan(&schemaVersion); err != nil {
 		return err
 	}
 
@@ -106,7 +110,7 @@ func (a *App) runConfig(ctx context.Context) error {
 	}
 
 	var version int
-	err = a.q.QueryRowContext(ctx, `SELECT version FROM schema_version WHERE id = 1`).Scan(&version)
+	err = a.db.QueryRowContext(ctx, `SELECT version FROM schema_version WHERE id = 1`).Scan(&version)
 	if err != nil {
 		return err
 	}
@@ -128,14 +132,7 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 	long := fs.Bool("long", false, "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args); err != nil {
-		if isHelpRequested(err) {
-			PrintCommandHelp("create")
-			return nil
-		}
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args, "create"); helped || err != nil {
 		return err
 	}
 
@@ -151,13 +148,11 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 	if strings.TrimSpace(*title) == "" {
 		return &CLIError{Code: "validation", Message: "title is required", ExitCode: 65}
 	}
-	if !*human {
-		resolved, err := ResolveDescription(*description)
-		if err != nil {
-			return err
-		}
-		*description = resolved
+	resolved, err := ResolveDescription(*description)
+	if err != nil {
+		return err
 	}
+	*description = resolved
 	if err := ValidateIssueType(*issueType); err != nil {
 		return err
 	}
@@ -165,7 +160,7 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 		return err
 	}
 	var parent *string
-	var parentInternalID any
+	var parentInternalID *int64
 	if strings.TrimSpace(*parentID) != "" {
 		parent = parentID
 		parentIssue, err := a.fetchIssue(ctx, *parent)
@@ -179,19 +174,61 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		parentInternalID = resolvedParentID
+		parentInternalID = &resolvedParentID
 	}
 
-	var internalID int64
-	err := a.withTx(ctx, func(tx *App) error {
-		prefix, err := tx.ensureProjectPrefix(ctx)
+	prefix, err := a.ensureProjectPrefix(ctx)
+	if err != nil {
+		return err
+	}
+
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	now := NowUTC()
+	result, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO issues (public_id, type, title, description, status, parent_id, priority, created_at, updated_at, closed_at)
+		 VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		*issueType,
+		strings.TrimSpace(*title),
+		strings.TrimSpace(*description),
+		StatusOpen,
+		parentInternalID,
+		*priority,
+		now,
+		now,
+	)
+	if err != nil {
+		return err
+	}
+
+	internalID, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+
+	var publicID string
+	if parentInternalID == nil {
+		publicID, err = RootPublicID(prefix, internalID)
 		if err != nil {
 			return err
 		}
-		internalID, err = tx.insertIssue(ctx, prefix, *issueType, *title, *description, *priority, parentInternalID)
+	} else {
+		publicID, err = nextChildPublicID(ctx, tx, *parentInternalID)
+		if err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE issues SET public_id = ? WHERE id = ?`, publicID, internalID); err != nil {
 		return err
-	})
-	if err != nil {
+	}
+
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 
@@ -204,37 +241,6 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 		return PrintJSON(created)
 	}
 	return PrintJSON(NewIssueRef(created))
-}
-
-// insertIssue inserts the row and assigns its public_id.
-func (a *App) insertIssue(ctx context.Context, prefix, issueType, title, description, priority string, parentInternalID any) (int64, error) {
-	now := NowUTC()
-	result, err := a.q.ExecContext(
-		ctx,
-		`INSERT INTO issues (public_id, type, title, description, status, parent_id, priority, created_at, updated_at, closed_at)
-		 VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-		issueType,
-		strings.TrimSpace(title),
-		strings.TrimSpace(description),
-		StatusOpen,
-		parentInternalID,
-		priority,
-		now,
-		now,
-	)
-	if err != nil {
-		return 0, err
-	}
-
-	internalID, err := result.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-
-	if err := a.assignPublicID(ctx, prefix, internalID, parentInternalID); err != nil {
-		return 0, err
-	}
-	return internalID, nil
 }
 
 func (a *App) runShow(ctx context.Context, args []string) error {
@@ -271,30 +277,21 @@ func (a *App) runShow(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := a.markShown(ctx, internalID); err != nil {
+		return err
+	}
 
-	return PrintJSON(ShowResponse{
+	resp := ShowResponse{
 		Issue:    iss,
 		Children: children,
 		Blockers: blockers,
 		Blocks:   blocks,
 		Notes:    notes,
-	})
-}
-
-const (
-	sortOldest = "oldest"
-	sortNewest = "newest"
-)
-
-func issueOrderBy(sortOrder string) (string, error) {
-	switch sortOrder {
-	case sortOldest:
-		return "i.created_at ASC, i.id ASC", nil
-	case sortNewest:
-		return "i.created_at DESC, i.id DESC", nil
-	default:
-		return "", &CLIError{Code: "usage", Message: "--sort must be one of: oldest, newest", ExitCode: 64}
 	}
+	if requested := strings.TrimSpace(args[0]); requested != iss.ID {
+		resp.MovedFrom = requested
+	}
+	return PrintJSON(resp)
 }
 
 func (a *App) runList(ctx context.Context, args []string) error {
@@ -307,61 +304,13 @@ func (a *App) runList(ctx context.Context, args []string) error {
 	long := fs.Bool("long", false, "")
 	human := fs.Bool("human", false, "")
 	tree := fs.Bool("tree", false, "")
-	sortOrder := fs.String("sort", sortOldest, "")
-	limit := fs.Int("limit", 0, "")
-	offset := fs.Int("offset", 0, "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args); err != nil {
-		if isHelpRequested(err) {
-			PrintCommandHelp("list")
-			return nil
-		}
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args, "list"); helped || err != nil {
 		return err
-	}
-
-	// Detect whether --limit was passed at all: limit=0 is the zero value, so
-	// an explicit --limit 0 must be distinguished from an omitted flag. When
-	// --limit is omitted entirely the queries run without LIMIT/OFFSET and the
-	// JSON response keeps its original shape (no total_count/has_more keys).
-	limitRequested := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "limit" {
-			limitRequested = true
-		}
-	})
-	if limitRequested && *limit <= 0 {
-		return &CLIError{Code: "usage", Message: "--limit must be a positive integer", ExitCode: 64}
-	}
-	if *offset < 0 {
-		return &CLIError{Code: "usage", Message: "--offset must be a non-negative integer", ExitCode: 64}
-	}
-	if !limitRequested && *offset != 0 {
-		return &CLIError{Code: "usage", Message: "--offset requires --limit", ExitCode: 64}
-	}
-	// Pagination applies to --human because it renders a flat ordered list,
-	// but not to --tree: a partial page breaks parent/child hierarchy
-	// rendering (children can appear without their parents), so the
-	// combination is rejected outright.
-	if *tree && (limitRequested || *offset != 0) {
-		return &CLIError{Code: "usage", Message: "--limit/--offset are not supported with --tree: tree rendering requires the full hierarchy", ExitCode: 64}
-	}
-
-	appendPagination := func(query string) (string, []any) {
-		if !limitRequested {
-			return query, nil
-		}
-		return query + ` LIMIT ? OFFSET ?`, []any{*limit, *offset}
 	}
 	if *human && *tree {
 		return &CLIError{Code: "usage", Message: "--human and --tree are mutually exclusive", ExitCode: 64}
-	}
-	orderBy, err := issueOrderBy(*sortOrder)
-	if err != nil {
-		return err
 	}
 	if *status != "" {
 		if err := ValidateStatus(*status); err != nil {
@@ -421,11 +370,10 @@ func (a *App) runList(ctx context.Context, args []string) error {
 
 	if *human || *tree {
 		query := fmt.Sprintf(
-			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s ORDER BY %s`,
-			issueSelectColumns("i"), where, orderBy,
+			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s ORDER BY i.created_at ASC`,
+			issueSelectColumns("i"), where,
 		)
-		query, paginationParams := appendPagination(query)
-		items, err := a.queryIssues(ctx, query, append(params, paginationParams...)...)
+		items, err := a.queryIssues(ctx, query, params...)
 		if err != nil {
 			return err
 		}
@@ -446,24 +394,12 @@ func (a *App) runList(ctx context.Context, args []string) error {
 		hiddenCount = count
 	}
 
-	// total_count is only computed when the caller paginates: it counts every
-	// row matching the filter clauses, ignoring LIMIT/OFFSET, so the caller
-	// can derive has_more and page counts without a second query.
-	totalCount := 0
-	if limitRequested {
-		countQuery := "SELECT COUNT(*) FROM issues i" + where
-		if err := a.q.QueryRowContext(ctx, countQuery, params...).Scan(&totalCount); err != nil {
-			return err
-		}
-	}
-
 	if *long {
 		query := fmt.Sprintf(
-			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s ORDER BY %s`,
-			issueSelectColumns("i"), where, orderBy,
+			`SELECT %s FROM issues i LEFT JOIN issues parent ON parent.id = i.parent_id%s ORDER BY i.created_at ASC`,
+			issueSelectColumns("i"), where,
 		)
-		query, paginationParams := appendPagination(query)
-		items, err := a.queryIssues(ctx, query, append(params, paginationParams...)...)
+		items, err := a.queryIssues(ctx, query, params...)
 		if err != nil {
 			return err
 		}
@@ -471,29 +407,20 @@ func (a *App) runList(ctx context.Context, args []string) error {
 		if defaultFilterActive {
 			response["hidden_count"] = hiddenCount
 		}
-		if limitRequested {
-			response["total_count"] = totalCount
-			response["has_more"] = *offset+len(items) < totalCount
-		}
 		return PrintJSON(response)
 	}
 
 	query := fmt.Sprintf(
-		`SELECT %s FROM issues i%s ORDER BY %s`,
-		issueRefSelectColumns("i"), where, orderBy,
+		`SELECT %s FROM issues i%s ORDER BY i.created_at ASC`,
+		issueRefSelectColumns("i"), where,
 	)
-	query, paginationParams := appendPagination(query)
-	items, err := a.queryIssueRefs(ctx, query, append(params, paginationParams...)...)
+	items, err := a.queryIssueRefs(ctx, query, params...)
 	if err != nil {
 		return err
 	}
 	response := map[string]any{"issues": items}
 	if defaultFilterActive {
 		response["hidden_count"] = hiddenCount
-	}
-	if limitRequested {
-		response["total_count"] = totalCount
-		response["has_more"] = *offset+len(items) < totalCount
 	}
 	return PrintJSON(response)
 }
@@ -525,14 +452,14 @@ func (a *App) countHiddenIssues(ctx context.Context, parentID, issueType, priori
 
 	query := "SELECT COUNT(*) FROM issues i WHERE " + strings.Join(clauses, " AND ")
 	var count int
-	if err := a.q.QueryRowContext(ctx, query, params...).Scan(&count); err != nil {
+	if err := a.db.QueryRowContext(ctx, query, params...).Scan(&count); err != nil {
 		return 0, err
 	}
 	return count, nil
 }
 
 func (a *App) runStatus(ctx context.Context) error {
-	row := a.q.QueryRowContext(
+	row := a.db.QueryRowContext(
 		ctx,
 		`SELECT
 		 COUNT(*) AS total,
@@ -574,100 +501,29 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 		PrintCommandHelp("search")
 		return nil
 	}
-
-	// The query is a positional argument, so Go's flag package would stop
-	// parsing at it ("ait search auth --limit 2"). Pre-scan for the known
-	// pagination and sort flags ourselves so they work on either side of the query,
-	// while anything else (including tokens starting with "-") stays a
-	// positional keyword, preserving the old behavior.
-	var flagArgs []string
-	var positional []string
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "--limit" || args[i] == "--offset" || args[i] == "--sort":
-			if i+1 >= len(args) {
-				return &CLIError{Code: "usage", Message: fmt.Sprintf("missing value for %s", args[i]), ExitCode: 64}
-			}
-			flagArgs = append(flagArgs, args[i], args[i+1])
-			i++
-		case strings.HasPrefix(args[i], "--limit=") || strings.HasPrefix(args[i], "--offset=") || strings.HasPrefix(args[i], "--sort="):
-			flagArgs = append(flagArgs, args[i])
-		default:
-			positional = append(positional, args[i])
-		}
-	}
-
-	fs := flag.NewFlagSet("search", flag.ContinueOnError)
-	limit := fs.Int("limit", 0, "")
-	offset := fs.Int("offset", 0, "")
-	sortOrder := fs.String("sort", sortOldest, "")
-	fs.SetOutput(io.Discard)
-
-	if err := fs.Parse(flagArgs); err != nil {
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if len(positional) != 1 {
+	if len(args) != 1 {
 		return &CLIError{Code: "usage", Message: "usage: ait search <keyword>", ExitCode: 64}
 	}
+	needle := "%" + args[0] + "%"
 
-	// Same pagination contract as list: --limit opts into pagination (and the
-	// total_count/has_more response fields), --offset requires --limit, and
-	// omitting both preserves the original unpaginated behavior.
-	limitRequested := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "limit" {
-			limitRequested = true
-		}
-	})
-	if limitRequested && *limit <= 0 {
-		return &CLIError{Code: "usage", Message: "--limit must be a positive integer", ExitCode: 64}
-	}
-	if *offset < 0 {
-		return &CLIError{Code: "usage", Message: "--offset must be a non-negative integer", ExitCode: 64}
-	}
-	if !limitRequested && *offset != 0 {
-		return &CLIError{Code: "usage", Message: "--offset requires --limit", ExitCode: 64}
-	}
-	orderBy, err := issueOrderBy(*sortOrder)
-	if err != nil {
-		return err
-	}
-	needle := "%" + positional[0] + "%"
-
-	query := fmt.Sprintf(
-		`SELECT %s
-		 FROM issues i
-		 LEFT JOIN issues parent ON parent.id = i.parent_id
-		 WHERE i.title LIKE ? COLLATE NOCASE OR i.description LIKE ? COLLATE NOCASE
-		 ORDER BY `+orderBy,
-		issueSelectColumns("i"),
+	items, err := a.queryIssues(
+		ctx,
+		fmt.Sprintf(
+			`SELECT %s
+			 FROM issues i
+			 LEFT JOIN issues parent ON parent.id = i.parent_id
+			 WHERE i.title LIKE ? COLLATE NOCASE OR i.description LIKE ? COLLATE NOCASE
+			 ORDER BY i.created_at ASC`,
+			issueSelectColumns("i"),
+		),
+		needle,
+		needle,
 	)
-	params := []any{needle, needle}
-	if limitRequested {
-		query += ` LIMIT ? OFFSET ?`
-		params = append(params, *limit, *offset)
-	}
-
-	items, err := a.queryIssues(ctx, query, params...)
 	if err != nil {
 		return err
 	}
 
-	response := map[string]any{"issues": items}
-	if limitRequested {
-		var totalCount int
-		if err := a.q.QueryRowContext(
-			ctx,
-			`SELECT COUNT(*) FROM issues i WHERE i.title LIKE ? COLLATE NOCASE OR i.description LIKE ? COLLATE NOCASE`,
-			needle,
-			needle,
-		).Scan(&totalCount); err != nil {
-			return err
-		}
-		response["total_count"] = totalCount
-		response["has_more"] = *offset+len(items) < totalCount
-	}
-	return PrintJSON(response)
+	return PrintJSON(map[string]any{"issues": items})
 }
 
 func (a *App) runUpdate(ctx context.Context, args []string) error {
@@ -693,43 +549,45 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 	claimAgent := fs.String("claim", "", "")
 	human := fs.Bool("human", false, "")
 	long := fs.Bool("long", false, "")
+	force := fs.Bool("force", false, "")
+	skipReadCheck := fs.Bool(strings.TrimPrefix(SkipReadCheckFlag, "--"), false, "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args[1:]); err != nil {
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args[1:], "update"); helped || err != nil {
 		return err
 	}
 
-	// Detect whether --claim was passed at all, so that --claim with an empty
-	// value can be rejected (matching the `claim` command) rather than silently
-	// ignored.
-	claimRequested, titleRequested, descriptionRequested := false, false, false
+	// Detect whether --claim / --description were passed at all, so that an
+	// empty value can be rejected (matching the `claim` command) rather than
+	// silently ignored. An empty description in particular is almost always
+	// an empty heredoc or a missing variable, not a request to blank the body.
+	claimRequested := false
+	descriptionRequested := false
+	parentRequested := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "claim":
 			claimRequested = true
-		case "title":
-			titleRequested = true
 		case "description":
 			descriptionRequested = true
+		case "parent":
+			parentRequested = true
 		}
 	})
 
-	if *human && (titleRequested || descriptionRequested) {
+	if *human && (*title != "" || *description != "") {
 		return &CLIError{Code: "usage", Message: "--human cannot be combined with --title or --description", ExitCode: 64}
 	}
-	if titleRequested && strings.TrimSpace(*title) == "" {
-		return &CLIError{Code: "validation", Message: "title is required", ExitCode: 65}
-	}
 
-	if *description != "" {
+	if descriptionRequested {
 		resolved, err := ResolveDescription(*description)
 		if err != nil {
 			return err
 		}
 		*description = resolved
+		if strings.TrimSpace(*description) == "" {
+			return &CLIError{Code: "validation", Message: "description cannot be empty; to replace the body, pass the whole new text", ExitCode: 65}
+		}
 	}
 
 	current, err := a.fetchIssueByInternalID(ctx, internalID)
@@ -737,16 +595,31 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 		return err
 	}
 
-	// An explicit --description "" clears the description.
-	setTitle, setDescription := *title != "", descriptionRequested
+	if *title != "" || descriptionRequested || *human {
+		if err := a.checkShown(ctx, internalID, current.ID, *skipReadCheck); err != nil {
+			return err
+		}
+	}
+
 	if *human {
 		edTitle, edDesc, err := EditIssueMessage(current.Title, current.Description)
 		if err != nil {
 			return err
 		}
-		// Compared with what is stored, so an emptied description is an edit.
-		*title, setTitle = edTitle, edTitle != current.Title
-		*description, setDescription = edDesc, edDesc != current.Description
+		if edTitle != strings.TrimSpace(current.Title) {
+			*title = edTitle
+		}
+		if edDesc != strings.TrimSpace(current.Description) {
+			if strings.TrimSpace(edDesc) == "" {
+				return &CLIError{Code: "validation", Message: "description cannot be empty; no changes were saved", ExitCode: 65}
+			}
+			*description = edDesc
+		}
+	}
+	if *description != "" {
+		if err := checkDescriptionShrink(current.ID, current.Description, *description, *force); err != nil {
+			return err
+		}
 	}
 	if *status != "" {
 		if err := ValidateStatus(*status); err != nil {
@@ -761,21 +634,34 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	if *parentID != "" {
-		if current.Type == "initiative" {
-			return &CLIError{Code: "validation", Message: "initiatives cannot have a parent", ExitCode: 65}
+	// --parent <id> moves the issue; --parent "" makes it a root. Moving to
+	// the parent it already has is a no-op.
+	var newParentID *int64
+	move := false
+	if parentRequested {
+		if strings.TrimSpace(*parentID) != "" {
+			resolved, err := a.resolveIssueID(ctx, *parentID)
+			if err != nil {
+				return err
+			}
+			newParentID = &resolved
 		}
-		return &CLIError{Code: "validation", Message: "changing parent is not supported once hierarchical ids are enabled", ExitCode: 65}
+		var currentParentID *int64
+		if err := a.db.QueryRowContext(ctx, `SELECT parent_id FROM issues WHERE id = ?`, internalID).Scan(&currentParentID); err != nil {
+			return err
+		}
+		move = (newParentID == nil) != (currentParentID == nil) ||
+			(newParentID != nil && *newParentID != *currentParentID)
 	}
 
 	var sets []string
 	var params []any
 
-	if setTitle {
+	if *title != "" {
 		sets = append(sets, "title = ?")
 		params = append(params, strings.TrimSpace(*title))
 	}
-	if setDescription {
+	if *description != "" {
 		sets = append(sets, "description = ?")
 		params = append(params, strings.TrimSpace(*description))
 	}
@@ -798,36 +684,42 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 		if agentName == "" {
 			return &CLIError{Code: "validation", Message: "agent name is required", ExitCode: 65}
 		}
+		// Checked early so a claimed issue is refused before any move; the
+		// conditional write below settles a race with another agent.
 		if current.ClaimedBy != nil {
-			return &CLIError{
-				Code:     "conflict",
-				Message:  fmt.Sprintf("issue %s is already claimed by %s", current.ID, *current.ClaimedBy),
-				ExitCode: 65,
-			}
+			return alreadyClaimedError(current.ID, *current.ClaimedBy)
 		}
 		sets = append(sets, "claimed_by = ?", "claimed_at = ?")
 		params = append(params, agentName, NowUTC())
 	}
-	if len(sets) == 0 {
+	if len(sets) == 0 && !parentRequested {
 		return &CLIError{Code: "validation", Message: "no fields were provided to update", ExitCode: 65}
 	}
 
-	sets = append(sets, "updated_at = ?")
-	params = append(params, NowUTC(), internalID)
-
-	query := "UPDATE issues SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-	if claimRequested {
-		query += " AND claimed_by IS NULL"
-	}
-	result, err := a.q.ExecContext(ctx, query, params...)
-	if err != nil {
-		return err
-	}
-	if rows, _ := result.RowsAffected(); rows == 0 {
-		if claimRequested {
-			return a.claimConflict(ctx, internalID)
+	if move {
+		if err := a.moveIssue(ctx, internalID, newParentID); err != nil {
+			return err
 		}
-		return &CLIError{Code: "not_found", Message: fmt.Sprintf("issue %s not found", id), ExitCode: 66}
+	}
+
+	if len(sets) > 0 {
+		sets = append(sets, "updated_at = ?")
+		params = append(params, NowUTC(), internalID)
+
+		query := "UPDATE issues SET " + strings.Join(sets, ", ") + " WHERE id = ?"
+		if claimRequested {
+			query += " AND claimed_by IS NULL"
+		}
+		result, err := a.db.ExecContext(ctx, query, params...)
+		if err != nil {
+			return err
+		}
+		if rows, _ := result.RowsAffected(); rows == 0 {
+			if claimRequested {
+				return a.claimConflict(ctx, internalID)
+			}
+			return &CLIError{Code: "not_found", Message: fmt.Sprintf("issue %s not found", id), ExitCode: 66}
+		}
 	}
 
 	updated, err := a.fetchIssueByInternalID(ctx, internalID)
@@ -841,9 +733,7 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 	return PrintJSON(NewIssueRef(updated))
 }
 
-// runStatusChange validates, attaches noteBody (if any) and writes the new
-// status in one transaction, so a rejected or failed change leaves no note.
-func (a *App) runStatusChange(ctx context.Context, args []string, nextStatus, noteBody string) error {
+func (a *App) runStatusChange(ctx context.Context, args []string, nextStatus string) error {
 	long, args := extractLongFlag(args)
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
 		PrintCommandHelp(CommandNameForStatus(nextStatus))
@@ -856,34 +746,27 @@ func (a *App) runStatusChange(ctx context.Context, args []string, nextStatus, no
 	if err != nil {
 		return err
 	}
-	err = a.withTx(ctx, func(tx *App) error {
-		current, err := tx.fetchIssueByInternalID(ctx, internalID)
-		if err != nil {
-			return err
-		}
-		if err := ValidateTransition(current.Status, nextStatus); err != nil {
-			return err
-		}
-		if noteBody != "" {
-			if _, _, err := tx.addNote(ctx, internalID, noteBody); err != nil {
-				return err
-			}
-		}
-
-		closedAt := any(nil)
-		if nextStatus == StatusClosed {
-			closedAt = NowUTC()
-		}
-		_, err = tx.q.ExecContext(
-			ctx,
-			`UPDATE issues SET status = ?, updated_at = ?, closed_at = ? WHERE id = ?`,
-			nextStatus,
-			NowUTC(),
-			closedAt,
-			internalID,
-		)
+	current, err := a.fetchIssueByInternalID(ctx, internalID)
+	if err != nil {
 		return err
-	})
+	}
+	if err := ValidateTransition(current.Status, nextStatus); err != nil {
+		return err
+	}
+
+	closedAt := any(nil)
+	if nextStatus == StatusClosed {
+		closedAt = NowUTC()
+	}
+
+	_, err = a.db.ExecContext(
+		ctx,
+		`UPDATE issues SET status = ?, updated_at = ?, closed_at = ? WHERE id = ?`,
+		nextStatus,
+		NowUTC(),
+		closedAt,
+		internalID,
+	)
 	if err != nil {
 		return err
 	}
@@ -933,20 +816,10 @@ func (a *App) runClaim(ctx context.Context, args []string) error {
 		return &CLIError{Code: "validation", Message: "agent name is required", ExitCode: 65}
 	}
 
-	current, err := a.fetchIssueByInternalID(ctx, internalID)
-	if err != nil {
-		return err
-	}
-	if current.ClaimedBy != nil {
-		return &CLIError{
-			Code:     "conflict",
-			Message:  fmt.Sprintf("issue %s is already claimed by %s", current.ID, *current.ClaimedBy),
-			ExitCode: 65,
-		}
-	}
-
+	// One conditional write, so two agents racing for the same issue cannot
+	// both pass a check and then both write.
 	now := NowUTC()
-	result, err := a.q.ExecContext(ctx,
+	result, err := a.db.ExecContext(ctx,
 		`UPDATE issues SET claimed_by = ?, claimed_at = ?, updated_at = ? WHERE id = ? AND claimed_by IS NULL`,
 		agentName, now, now, internalID,
 	)
@@ -967,21 +840,26 @@ func (a *App) runClaim(ctx context.Context, args []string) error {
 	return PrintJSON(NewIssueRef(updated))
 }
 
-// claimConflict reports why a guarded claim UPDATE matched no row.
+func alreadyClaimedError(issueID, claimedBy string) *CLIError {
+	return &CLIError{
+		Code:     "conflict",
+		Message:  fmt.Sprintf("issue %s is already claimed by %s", issueID, claimedBy),
+		ExitCode: 65,
+	}
+}
+
+// claimConflict explains a conditional claim that changed no rows: another
+// agent got there first, or the issue has gone (fetch reports not_found).
 func (a *App) claimConflict(ctx context.Context, internalID int64) error {
 	current, err := a.fetchIssueByInternalID(ctx, internalID)
 	if err != nil {
 		return err
 	}
-	claimedBy := ""
+	claimedBy := "another agent"
 	if current.ClaimedBy != nil {
 		claimedBy = *current.ClaimedBy
 	}
-	return &CLIError{
-		Code:     "conflict",
-		Message:  fmt.Sprintf("issue %s is already claimed by %s", current.ID, claimedBy),
-		ExitCode: 65,
-	}
+	return alreadyClaimedError(current.ID, claimedBy)
 }
 
 func (a *App) runUnclaim(ctx context.Context, args []string) error {
@@ -999,7 +877,7 @@ func (a *App) runUnclaim(ctx context.Context, args []string) error {
 	}
 
 	now := NowUTC()
-	_, err = a.q.ExecContext(ctx,
+	_, err = a.db.ExecContext(ctx,
 		`UPDATE issues SET claimed_by = NULL, claimed_at = NULL, updated_at = ? WHERE id = ?`,
 		now, internalID,
 	)
@@ -1024,6 +902,7 @@ func (a *App) runClose(ctx context.Context, args []string) error {
 	// compatibility.
 	cascade := false
 	long := false
+	skipReadCheck := false
 	var note string
 	var filtered []string
 	for i := 0; i < len(args); i++ {
@@ -1031,6 +910,10 @@ func (a *App) runClose(ctx context.Context, args []string) error {
 		if arg == "--help" || arg == "-h" {
 			PrintCommandHelp("close")
 			return nil
+		}
+		if arg == SkipReadCheckFlag {
+			skipReadCheck = true
+			continue
 		}
 		if arg == "--cascade" {
 			cascade = true
@@ -1052,24 +935,33 @@ func (a *App) runClose(ctx context.Context, args []string) error {
 		return &CLIError{Code: "usage", Message: "usage: ait close <id> [--cascade] [--note <text>] [--long]", ExitCode: 64}
 	}
 
-	// --note (or the --reason alias) is attached in the same transaction as the
-	// close, via addNote so the command emits a single JSON document.
-	noteBody := ""
+	// If --note (or the --reason alias) was given, attach a closing note before
+	// closing. addNote (rather than runNoteAdd) is used so the command emits a
+	// single JSON document — the issue ref — rather than the note ack as well.
 	if strings.TrimSpace(note) != "" {
-		noteBody = "Closed: " + note
+		internalID, err := a.resolveIssueID(ctx, filtered[0])
+		if err != nil {
+			return err
+		}
+		if err := a.checkShown(ctx, internalID, filtered[0], skipReadCheck); err != nil {
+			return err
+		}
+		if _, _, err := a.addNote(ctx, internalID, "Closed: "+note); err != nil {
+			return err
+		}
 	}
 
 	if cascade {
-		return a.runCascadeClose(ctx, filtered[0], long, noteBody)
+		return a.runCascadeClose(ctx, filtered[0], long)
 	}
 	statusArgs := filtered
 	if long {
 		statusArgs = append(statusArgs, "--long")
 	}
-	return a.runStatusChange(ctx, statusArgs, StatusClosed, noteBody)
+	return a.runStatusChange(ctx, statusArgs, StatusClosed)
 }
 
-func (a *App) runCascadeClose(ctx context.Context, key string, long bool, noteBody string) error {
+func (a *App) runCascadeClose(ctx context.Context, key string, long bool) error {
 	internalID, err := a.resolveIssueID(ctx, key)
 	if err != nil {
 		return err
@@ -1079,8 +971,8 @@ func (a *App) runCascadeClose(ctx context.Context, key string, long bool, noteBo
 	closedRefs := make([]IssueRef, 0)
 	closedFull := make([]Issue, 0)
 
-	var closeTree func(a *App, id int64) error
-	closeTree = func(a *App, id int64) error {
+	var closeTree func(id int64) error
+	closeTree = func(id int64) error {
 		issue, err := a.fetchIssueByInternalID(ctx, id)
 		if err != nil {
 			return err
@@ -1088,7 +980,7 @@ func (a *App) runCascadeClose(ctx context.Context, key string, long bool, noteBo
 
 		// Only close issues that are open or in_progress.
 		if issue.Status == StatusOpen || issue.Status == StatusInProgress {
-			if _, err := a.q.ExecContext(ctx,
+			if _, err := a.db.ExecContext(ctx,
 				`UPDATE issues SET status = ?, updated_at = ?, closed_at = ? WHERE id = ?`,
 				StatusClosed, now, now, id,
 			); err != nil {
@@ -1103,7 +995,7 @@ func (a *App) runCascadeClose(ctx context.Context, key string, long bool, noteBo
 		}
 
 		// Recurse into children.
-		rows, err := a.q.QueryContext(ctx, `SELECT id FROM issues WHERE parent_id = ?`, id)
+		rows, err := a.db.QueryContext(ctx, `SELECT id FROM issues WHERE parent_id = ?`, id)
 		if err != nil {
 			return err
 		}
@@ -1121,22 +1013,14 @@ func (a *App) runCascadeClose(ctx context.Context, key string, long bool, noteBo
 		}
 
 		for _, childID := range childIDs {
-			if err := closeTree(a, childID); err != nil {
+			if err := closeTree(childID); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	err = a.withTx(ctx, func(tx *App) error {
-		if noteBody != "" {
-			if _, _, err := tx.addNote(ctx, internalID, noteBody); err != nil {
-				return err
-			}
-		}
-		return closeTree(tx, internalID)
-	})
-	if err != nil {
+	if err := closeTree(internalID); err != nil {
 		return err
 	}
 
@@ -1152,6 +1036,7 @@ func (a *App) runCancel(ctx context.Context, args []string) error {
 	// This mirrors the surface of `close`: --reason is kept as an alias for
 	// --note.
 	long := false
+	skipReadCheck := false
 	var note string
 	var filtered []string
 	for i := 0; i < len(args); i++ {
@@ -1159,6 +1044,10 @@ func (a *App) runCancel(ctx context.Context, args []string) error {
 		if arg == "--help" || arg == "-h" {
 			PrintCommandHelp("cancel")
 			return nil
+		}
+		if arg == SkipReadCheckFlag {
+			skipReadCheck = true
+			continue
 		}
 		if arg == "--long" {
 			long = true
@@ -1178,16 +1067,27 @@ func (a *App) runCancel(ctx context.Context, args []string) error {
 		return &CLIError{Code: "usage", Message: "usage: ait cancel <id> [--note <text>] [--long]", ExitCode: 64}
 	}
 
-	noteBody := ""
+	// If --note (or the --reason alias) was given, attach a note before
+	// cancelling. addNote (rather than runNoteAdd) is used so the command emits
+	// a single JSON document — the issue ref — rather than the note ack as well.
 	if strings.TrimSpace(note) != "" {
-		noteBody = "Cancelled: " + note
+		internalID, err := a.resolveIssueID(ctx, filtered[0])
+		if err != nil {
+			return err
+		}
+		if err := a.checkShown(ctx, internalID, filtered[0], skipReadCheck); err != nil {
+			return err
+		}
+		if _, _, err := a.addNote(ctx, internalID, "Cancelled: "+note); err != nil {
+			return err
+		}
 	}
 
 	statusArgs := filtered
 	if long {
 		statusArgs = append(statusArgs, "--long")
 	}
-	return a.runStatusChange(ctx, statusArgs, StatusCancelled, noteBody)
+	return a.runStatusChange(ctx, statusArgs, StatusCancelled)
 }
 
 // runDelete permanently removes an issue. Deletion is irreversible and is not
@@ -1256,7 +1156,7 @@ func (a *App) runReopen(ctx context.Context, args []string) error {
 		return err
 	}
 
-	_, err = a.q.ExecContext(
+	_, err = a.db.ExecContext(
 		ctx,
 		`UPDATE issues SET status = ?, updated_at = ?, closed_at = NULL WHERE id = ?`,
 		StatusOpen,
@@ -1283,14 +1183,7 @@ func (a *App) runReady(ctx context.Context, args []string) error {
 	issueType := fs.String("type", "", "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args); err != nil {
-		if isHelpRequested(err) {
-			PrintCommandHelp("ready")
-			return nil
-		}
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args, "ready"); helped || err != nil {
 		return err
 	}
 	if *issueType != "" {
@@ -1361,25 +1254,21 @@ func (a *App) runDepAdd(ctx context.Context, args []string) error {
 	if blockedInternalID == blockerInternalID {
 		return &CLIError{Code: "validation", Message: "an issue cannot depend on itself", ExitCode: 65}
 	}
-	// Cycle check and insert share one write transaction so concurrent
-	// opposite edges cannot both pass the check.
-	err = a.withTx(ctx, func(tx *App) error {
-		wouldCycle, err := tx.isReachable(ctx, blockerInternalID, blockedInternalID)
-		if err != nil {
-			return err
-		}
-		if wouldCycle {
-			return &CLIError{Code: "validation", Message: "adding this dependency would create a cycle", ExitCode: 65}
-		}
-		_, err = tx.q.ExecContext(
-			ctx,
-			`INSERT INTO issue_dependencies (blocked_id, blocker_id, created_at) VALUES (?, ?, ?)`,
-			blockedInternalID,
-			blockerInternalID,
-			NowUTC(),
-		)
+	wouldCycle, err := a.isReachable(ctx, blockerInternalID, blockedInternalID)
+	if err != nil {
 		return err
-	})
+	}
+	if wouldCycle {
+		return &CLIError{Code: "validation", Message: "adding this dependency would create a cycle", ExitCode: 65}
+	}
+
+	_, err = a.db.ExecContext(
+		ctx,
+		`INSERT INTO issue_dependencies (blocked_id, blocker_id, created_at) VALUES (?, ?, ?)`,
+		blockedInternalID,
+		blockerInternalID,
+		NowUTC(),
+	)
 	if err != nil {
 		if dependencyAlreadyExists(err) {
 			return &CLIError{Code: "validation", Message: "dependency already exists", ExitCode: 65}
@@ -1416,7 +1305,7 @@ func (a *App) runDepRemove(ctx context.Context, args []string) error {
 		return err
 	}
 
-	result, err := a.q.ExecContext(
+	result, err := a.db.ExecContext(
 		ctx,
 		`DELETE FROM issue_dependencies WHERE blocked_id = ? AND blocker_id = ?`,
 		blockedInternalID,
@@ -1568,21 +1457,18 @@ func (a *App) addNote(ctx context.Context, internalID int64, body string) (strin
 	}
 	createdAt := NowUTC()
 
-	err = a.withTx(ctx, func(tx *App) error {
-		if _, err := tx.q.ExecContext(
-			ctx,
-			`INSERT INTO issue_notes (id, issue_id, body, created_at) VALUES (?, ?, ?, ?)`,
-			noteID,
-			internalID,
-			body,
-			createdAt,
-		); err != nil {
-			return err
-		}
-		_, err := tx.q.ExecContext(ctx, `UPDATE issues SET updated_at = ? WHERE id = ?`, NowUTC(), internalID)
-		return err
-	})
-	if err != nil {
+	if _, err := a.db.ExecContext(
+		ctx,
+		`INSERT INTO issue_notes (id, issue_id, body, created_at) VALUES (?, ?, ?, ?)`,
+		noteID,
+		internalID,
+		body,
+		createdAt,
+	); err != nil {
+		return "", "", err
+	}
+
+	if _, err := a.db.ExecContext(ctx, `UPDATE issues SET updated_at = ? WHERE id = ?`, NowUTC(), internalID); err != nil {
 		return "", "", err
 	}
 
@@ -1694,14 +1580,7 @@ func (a *App) runFlush(ctx context.Context, args []string) error {
 	summary := fs.String("summary", "", "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args); err != nil {
-		if isHelpRequested(err) {
-			PrintCommandHelp("flush")
-			return nil
-		}
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args, "flush"); helped || err != nil {
 		return err
 	}
 
@@ -1730,14 +1609,7 @@ func (a *App) runLog(ctx context.Context, args []string) error {
 	search := fs.String("search", "", "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args); err != nil {
-		if isHelpRequested(err) {
-			PrintCommandHelp("log")
-			return nil
-		}
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args, "log"); helped || err != nil {
 		return err
 	}
 
@@ -1806,14 +1678,7 @@ func (a *App) runLogPurge(ctx context.Context, args []string) error {
 	full := fs.Bool("full", false, "")
 	fs.SetOutput(io.Discard)
 
-	if err := fs.Parse(args); err != nil {
-		if isHelpRequested(err) {
-			PrintCommandHelp("log purge")
-			return nil
-		}
-		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
-	}
-	if err := rejectExtraArgs(fs); err != nil {
+	if helped, err := parseFlags(fs, args, "log purge"); helped || err != nil {
 		return err
 	}
 

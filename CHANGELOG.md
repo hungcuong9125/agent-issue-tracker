@@ -7,50 +7,109 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Important
-- This fork's schema migrations 5 and 6 are **not** the migrations 5 and 6 of upstream `ohnotnow/agent-issue-tracker` (v1.16.0 and later). Do not use one database with both.
+## [1.20.4] - 2026-12-09
 
 ### Changed
-- `flush`, `init`, `create`, `list`, `ready`, `log`, `log purge`, `update` and `self-update` now reject unexpected positional arguments (usage error, exit 64). They used to be ignored, so `ait flush <id> --dry-run` performed a real flush.
+- The release workflow uses the latest major versions of its GitHub Actions (checkout v7, setup-go v7, upload-artifact v7, download-artifact v8, action-gh-release v3), still pinned to commit SHAs, and runs `go mod verify` before testing.
+
+## [1.20.3] - 2026-12-09
+
+### Changed
+- Building ait from source (`go install`) now needs Go 1.27 or later, up from 1.24.1. Release binaries were already built with the current stable Go, so they are unaffected.
+- Updated all dependencies, including the SQLite driver (modernc.org/sqlite 1.46.1 to 1.64.0).
+- The release workflow pins its GitHub Actions to commit SHAs and runs govulncheck v1.10.0.
+
+### Security
+- golang.org/x/sys 0.37.0 to 0.51.0 fixes GO-2026-5024 (CVE-2026-39824, low severity, Windows only). ait never called the affected code.
+
+## [1.20.2] - 2026-11-16
+
+### Changed
+- The release workflow runs govulncheck and won't publish if it finds vulnerabilities the code reaches. It also builds with the newest stable Go (`check-latest`) rather than whatever the runner has cached.
+
+## [1.20.1] - 2026-11-07
+
+### Changed
+- The main skill is now called `ait` rather than `ait-usage`, so its name matches its folder (`claude/skills/ait/`). Run `ait install-skills` to pick up the new name.
+
+## [1.20.0] - 2026-11-07
+
+### Added
+- The `ait-expand-issue` and `ait-feature-workflow` skills now ship with ait (`ait install-skills`). They used to live in the agentic-stuff repo as `expand-issue` and `feature-workflow`. `ait-expand-issue` turns a terse "note to self" issue into a plan document ready for `plan-to-ait`; `ait-feature-workflow` runs a feature from `ait ready` through plan mode and `plan-to-ait` to implementing against each issue's acceptance criteria. If you have the old names installed, remove `~/.claude/skills/expand-issue/` and `~/.claude/skills/feature-workflow/` (agentic-stuff's `./migrate` does it for you); both new skills mention it if they spot the old copy.
 
 ### Fixed
-- `delete --cascade`, `flush`, `close`/`cancel --note`, `close --cascade`, `note add` and `create` each write in one transaction, so a failure no longer leaves a half-applied change.
-- Two agents claiming the same issue at once can no longer both succeed (`claim`, `update --claim`).
-- Two concurrent `dep add` calls can no longer create a dependency cycle.
-- `update --title ""` or a blank title is rejected instead of bypassing `title is required`.
-- Creating a child after deleting an earlier sibling no longer collides with an existing ID.
-- SQLite `foreign_keys` and `busy_timeout` now apply to every pooled connection.
-- `list --tree` and `list --human` no longer drop issues whose parent falls outside the matched set — the default closed/cancelled filter, `--status`/`--type`/`--parent`, or a `--human` page. Such an issue is promoted to a display root, so each matched id renders exactly once, its matching descendants stay nested under it, and no non-matching ancestor is invented to reach it.
-- `list --tree`/`--human` title truncation now cuts on grapheme-cluster boundaries instead of raw bytes, so Vietnamese NFC/NFD titles, variation selectors, skin-tone modifiers and ZWJ emoji are no longer split into invalid UTF-8. Stored titles are untouched; bytes that are already invalid are repaired with U+FFFD at render time only. The human table's suffix column width is clamped to stay positive in deep hierarchies.
-- The grapheme scan behind title truncation now only lets a ZWJ join emoji. A title built from plain text interleaved with U+200D used to cluster into one indivisible run and so slipped past the 45-column limit whole — it is truncated like any other text, while `👨‍👩‍👧`, `🏳️‍🌈` and `🧑🏽‍🤝‍🧑🏾` still render as single clusters and flag pairs (`🇻🇳`) are never split. The pass keeps no per-cluster allocation and stops at the cut instead of indexing the whole string.
-- `ProjectRoot()` now verifies a linked-worktree `.git` pointer before trusting it: the pointer must name exactly `<main>/.git/worktrees/<name>`, that directory must exist, and its own `gitdir` file must point back at the `.git` file which named it, with `<main>/.git` a real directory. Stale pointers left by `git worktree remove`, forged back-pointers, bare-repo worktrees (`<repo>.git/worktrees/<name>`), submodules inside a linked worktree (`<main>/.git/worktrees/<wt>/modules/<submod>`) and pointers collapsing to the filesystem root now fall back to the directory the command ran in, instead of aiming at another repository's database or `.gitignore`. A shared main-checkout DB supersedes any per-worktree `.ait/ait.db` an older version created.
-- An issue ID now keeps meaning the same issue for as long as it exists. Opening the database used to renumber children densely, so after deleting `X.2` a recorded `X.3` silently pointed at the next sibling. Existing IDs are now never renumbered, numbering can have gaps, and the number of a deleted child is not given to a later one (schema migration 5 adds `issues.last_child_suffix` to remember it; numbers freed before the upgrade are unknown to it). `init --prefix` still re-keys every ID, and each issue keeps its own suffix.
-- Siblings whose creation times disagree with the order of their IDs (a clock stepping back, two agents creating at once) no longer make every command fail with `UNIQUE constraint failed: issues.public_id`. Databases already in that state open again with their IDs unchanged.
-- `create --human` and `update --human` no longer delete description lines starting with `#`, such as Markdown headings, nor ignore a title that starts with one. This replaces the earlier rule that such lines are comments. Only the editor's own help text is removed, a field you do not touch is left exactly as stored, and text directly under the title line is kept as description instead of being dropped.
-- Deleting the whole description in `update --human` now clears it. It used to be ignored: silently when the title changed too, otherwise with `no fields were provided to update`. An explicit `update --description ""` clears it too; leaving the flag out keeps the description.
-- `create --human` no longer reads a description that starts with `@` as a file name; `@file` still works with `--description`.
-- A schema upgrade interrupted between a step and the recording of its version resumes on the next run instead of failing on a duplicate column. Several processes opening an old database at once now upgrade it once.
-- `init --prefix` changes the prefix and the IDs in one transaction, so an interruption or a concurrent `create` can no longer leave issues under the old prefix.
-- Commands that only read no longer take the database write lock on startup.
-- Older binaries can no longer change issue IDs in an upgraded database (schema migration 6). **If you share a database between several copies of `ait`, upgrade all of them.** v1.15.0 and earlier keep working only while a command would not change or reuse an ID; otherwise they stop, changing nothing, with `this database needs a newer ait: this version would change or reuse existing issue IDs, so the command was stopped`. Run `ait self-update` or install the current release, then retry.
-- A database with a newer schema than the binary understands is now refused with the error code `schema_too_new` and left untouched, instead of being used as if it were current.
+- The feature workflow told agents to close issues with `ait close <id> --message`, which isn't a flag; it now says `--note`.
+
+## [1.19.2] - 2026-11-07
+
+### Changed
+- `ait self-update` no longer lists every installed skill, agent and command after an update. It used to run the new binary's `install-skills --dry-run` and print the whole comparison, even when nothing had changed, and then always told you to run `install-skills`. It now prints one line pointing you at `ait install-skills --dry-run`. Your first update from 1.19.1 or earlier still shows the old listing, because that update runs the old binary's code.
+
+## [1.19.1] - 2026-11-07
+
+### Fixed
+- `ait init --help` (and `-h`) printed its usage but also created `.ait/` in the current folder, and a `.gitignore` entry in a git repository. Help is now answered before the database is touched, so asking for it never changes anything on disk. This also means `ait list --help`, `ait dep add --help` and the other commands that use the database show their usage before `init` has been run, instead of the "not initialised" error. Thanks to nickgarvey for reporting it (#4).
+
+## [1.19.0] - 2026-11-07
+
+### Added
+- `ait install-skills` installs the Claude Code skills, agents and command that go with this ait, which are now built into the binary, so a binary and its skills always come from the same release. Until now they were copied by hand from the repo's `claude/` folder, and `self-update` gave no hint that the skills had changed too. A missing file is added and an identical one left alone; if you've edited your installed copy, it asks before replacing it (`[y/N/d]`, where `d` shows the diff). Run without a terminal on stdin, as an agent runs it, it never asks: changed files are left as they are and listed. `--dry-run` only reports, `--force` replaces without asking, and `--dir` installs into a config directory other than `~/.claude`. It never deletes anything.
+- `ait version` says whether the installed skills match the ones in this binary, and `ait self-update` checks the new release's skills against yours straight after it swaps the binary in.
+- The README explains how to use the skills and agents with OpenCode and Codex: `install-skills --dir ~/.config/opencode` or `--dir ~/.codex`, and how to convert the Markdown agents into Codex's TOML format by hand.
+- The `ait-audit` and `ait-amnesia-check` agents now ship with ait. The ait skill gains a "Turning a Plan into Issues" section: the overlap check, initiatives and epics, phase trackers, naming prerequisites, and when to offer an amnesia check.
+
+### Changed
+- The `plan-to-ait` agent is the newer, shorter version that leaves the craft of writing issues to the `spec-crafting` skill (in the agentic-stuff repo) and the ait mechanics to the ait skill.
+- `ait help` sizes its command column to the longest command name, so `install-skills` lines up with the rest.
+
+### Removed
+- The `ait-fleet` skill. If you have it installed, delete `~/.claude/skills/ait-fleet/`. The `ait-crafting` skill, which lived in the agentic-stuff repo, is retired too, so delete `~/.claude/skills/ait-crafting/` once you have `spec-crafting`.
+
+## [1.18.0] - 2026-10-29
+
+The first release to come out of a full code review rather than a feature request. There are no new commands, but there is a run of fixes to IDs, claims, migrations and argument handling, which matter most when several agents share one tracker.
+
+### Added
+- An Installation section in the README. It shows how to download the prebuilt binary for your platform with `curl` from the `releases/latest` URL, which always points at the newest release, so you don't need Go or the current version number.
+
+### Changed
+- Commands now refuse stray words instead of silently ignoring every flag after them. Go's flag parser stops at the first positional word, and no command checked for leftovers, so `ait flush preview --dry-run` really flushed (the `--dry-run` was never seen), `ait self-update check` would have installed rather than checked, and `create`, `update`, `list`, `ready`, `log`, `log purge` and `init` quietly dropped filters or field changes. They now return a `usage` error (exit 64) naming the unexpected argument, before changing anything. This could break a script that relied on the old leniency, such as `ait list open`; use `--status open` instead.
+- Release binaries are now built with the current stable Go rather than the `go 1.24.1` minimum in `go.mod`, so they pick up compiler and standard library security fixes. The release workflow also runs `go vet` and the test suite before it publishes anything.
+
+### Fixed
+- A deleted child's number could be handed out again. 1.16.1 stopped siblings being renumbered, but the next number was still worked out from the children (and moved-away aliases) that survived, so deleting the only child, the highest-numbered child, or a moved issue whose alias held the number left nothing to remember it. The next child got the same ID, and any note or commit that mentioned the deleted one silently pointed at the newcomer. Each parent now records the highest number it has ever handed out (schema migration 7). Numbers freed before upgrading can't be recovered, so one of those may be reused once.
+- Two agents claiming the same issue at the same moment could both be told they had it. `claim` and `update --claim` read the issue, checked nobody held it, then wrote the claim, so racing agents could all pass the check; with eight processes racing, the old binary had more than one winner in 6 rounds out of 15. The claim is now a single conditional write: exactly one agent wins, the rest get the usual `conflict` error, and a losing `update --claim` changes none of its other fields either.
+- A failed upgrade could leave the database unusable. The schema version was only recorded after every pending migration had run, so if a later one failed, the earlier ones were applied but not recorded, and every following command tried them again and failed (`duplicate column name`). Separately, several agents starting at once after an upgrade all raced to apply the same migration, and some failed on their first command (13 opens in 80 in a test). Each migration now records its own version as it commits, and rechecks after taking the write lock, so it is applied exactly once.
+- SQLite's `foreign_keys` and `busy_timeout` settings only reached one database connection. Any other connection had cascading deletes switched off and gave up on a lock immediately instead of waiting. They are now applied to every connection.
+- `update --human` deleted Markdown headings and other lines starting with `#` from the description, even when only the title was changed, because every `#` line was treated as help text. A title starting with `#` (`#42 regression`) disappeared entirely and the first line of the body took its place. The help text now sits below a git-style `# ---- >8 ----` line, and only that line and what follows are discarded. If the line is deleted, the old behaviour applies, so the help never ends up in the description.
+- `list --human` and `list --tree` drew nothing for children whose parent had been filtered out: `list --parent <epic> --human` printed an empty list although the JSON had the tasks, and closing an epic hid its still-open children from the default human list. Such children are now drawn as roots under their full ID.
+- Bash completion failed to load in the bash 3.2 that ships with macOS (`syntax error near unexpected token '&'`). It now loads and completes there.
+- Correction to the 1.17.0 notes, which said moving an issue back to where it was restores its old ID. That holds for a move back to being a root; a move back under its former parent gets a new number.
+
+## [1.17.0] - 2026-10-10
+
+### Added
+- `update <id> --parent <new-parent>` moves an issue, children and all, to a different parent, and `--parent ""` makes it a standalone root. Until now `--parent` was accepted and then refused, so an issue filed under the wrong epic had to be recreated and the original cancelled with a pointer note. A moved issue gets new IDs that match its new place, so the dotted ID never claims a parent it no longer has. The old IDs are kept as aliases and still work in every command, so references in notes, commit messages and other issues keep landing on the right issue: `ait show <old-id>` returns the issue as normal, plus a `moved_from` field set to the ID you asked for. A number freed by a move is never handed out again, and moving an issue back to where it was restores its old ID. Moves are refused under the issue itself or one of its own descendants, and wherever the type rules forbid (an epic under a task, say). Schema migration 6 adds the `issue_aliases` table; deleting or flushing an issue removes its aliases too. Suggested by an agent that had just done the recreate-and-cancel dance by hand.
+
+## [1.16.1] - 2026-10-10
+
+### Fixed
+- Child IDs no longer shift when a sibling is deleted. A child's `.N` suffix was never stored for good: every time the database was opened, each parent's children were renumbered `.1`, `.2`, `.3` in creation order. That was harmless while children only ever closed or got cancelled, but after `ait delete <epic>.1 --force`, the old `.2` quietly became `.1` and `.3` became `.2`. Any note, commit message or other issue that mentioned `.2` then pointed at a different issue, with no warning. A child now keeps the number it was given at creation, and deleting a sibling just leaves a gap (`.2`, `.3`, `.4`). Databases that have already had a child deleted were renumbered at the time, and that can't be undone; IDs are stable from this release onwards.
+- Creating a child in the same process as a delete could fail with `UNIQUE constraint failed: issues.public_id`, because the new child's number came from counting its siblings, and after a gap that count matched a number already in use. New children now take one past the highest number in use. Ordinary CLI use never hit this, because the renumbering on open (above) closed the gap first.
+
+## [1.16.0] - 2026-09-19
+
+### Added
+- Guards against blind writes, mirrored in `ant` (same flags, same error codes). `update` refuses an empty `--description` (a literal empty string, or an `@file` with nothing in it) rather than silently ignoring it. A replacement description under half the length of the existing one is refused with a new `shrink` error unless `--force` is passed, on the theory that a diff or a summary was sent where the whole text was expected; growing a description is never questioned and descriptions under 200 characters are exempt. And when `CLAUDE_CODE_SESSION_ID` is set (Claude Code sets it for every command an agent runs), `show` now records the session and time against the issue, and `update --title/--description/--human` and `close`/`cancel --note` refuse with a new `unread` error unless that same session showed the issue within the last hour. The message says which it was: never shown, shown by a different session, or shown too long ago. Runs with no session id, i.e. a person in a terminal, are never checked. The override flag is deliberately long: `--dangerously-skip-read-check`. Schema migration 5 adds the two `shown_*` columns. This came out of a session where an agent overwrote a hand-written issue it had never read; the hour-long window exists because context compaction keeps the session id but not the memory of what was read.
+- `--description -` on `create` and `update` reads the description from stdin, so a heredoc works, matching `ant --body -`. Until now a bare `-` was taken literally, which is how the agent above replaced an issue body with a single dash. With the empty-body refusal, that same command is now an error.
 
 ## [1.15.0] - 2026-08-29
 
-### Added
-- `--limit` and `--offset` flags on `list` and `search` commands for pagination support, returning `total_count` and `has_more` metadata in JSON responses.
-- `--sort <order>` flag on `list` and `search` for creation-time ordering: `oldest` (default) or `newest`.
-- Project documentation in `docs/` including `WORKSPACE_PROTOCOL.md`, `issue-policy.md`, `FEATURE_INTAKE.md`, and design/review briefs.
-- Multi-repo orchestration and recap skills under `docs/ait-skills/` (`ait-fleet`, `ait-recap`, `PEER_REVIEW.md`).
+### Fixed
+- The self-update redirect for go-install users printed `go install github.com/ohnotnow/agent-issue-tracker@latest`, a command that could never work: `go.mod` declared the bare module name `agent-issue-tracker`, and Go refuses to install a module whose declared path doesn't match the path you asked for. The module is now declared under its full GitHub path and the hint points at `github.com/ohnotnow/agent-issue-tracker/cmd/ait@latest`, which installs a binary actually named `ait` rather than `agent-issue-tracker`. (Spotted by a passing agent reading the source; nobody had ever hit it in practice, because nobody could go-install the tool in the first place.) `go install` works from this release's tag onwards; older tags still carry the bare module name.
 
 ### Changed
-- The main package moved from the repository root to `cmd/ait/` in support of the fixes below (with `go install`, the binary is named after the last element of the package path). Local builds are now `go build -o ait ./cmd/ait`; release builds and docs updated to match. No change to the CLI itself.
-
-### Fixed
-- Deterministic ordering for paginated `list` results when sorted.
-- The self-update redirect for go-install users printed `go install github.com/ohnotnow/agent-issue-tracker@latest`, a command that could never work: `go.mod` declared the bare module name `agent-issue-tracker`, and Go refuses to install a module whose declared path doesn't match the path you asked for. The module is now declared under its full GitHub path and the hint points at `github.com/ohnotnow/agent-issue-tracker/cmd/ait@latest`, which installs a binary actually named `ait` rather than `agent-issue-tracker`. (Spotted by a passing agent reading the source; nobody had ever hit it in practice, because nobody could go-install the tool in the first place.) `go install` works from this release's tag onwards; older tags still carry the bare module name.
-- `ait` now finds the main checkout's `.ait/ait.db` when run from inside a linked git worktree, instead of reporting the project uninitialised. `ProjectRoot()` walked up to the first path named `.git` and stopped; in a worktree that path is a file pointing at `<main>/.git/worktrees/<name>`, so the root resolved to the worktree and its missing `.ait/` looked like an uninitialised project. It now parses the `gitdir:` pointer (relative paths resolved against the `.git` file's directory) and, when it names a `worktrees/<name>` entry under a `.git` directory, returns the parent of that `.git` directory. A plain `.git` directory, a malformed pointer, and an explicit `--db` are unaffected.
-
+- The main package moved from the repository root to `cmd/ait/` in support of the above (with `go install`, the binary is named after the last element of the package path). Local builds are now `go build -o ait ./cmd/ait`; release builds and docs updated to match. No change to the CLI itself.
 
 ## [1.14.0] - 2026-07-12
 
@@ -237,7 +296,19 @@ First stable release. Core feature set:
 - Forward-only schema migration system
 - Custom database path via `--db`
 
-[Unreleased]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.4...HEAD
+[1.20.4]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.3...v1.20.4
+[1.20.3]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.2...v1.20.3
+[1.20.2]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.1...v1.20.2
+[1.20.1]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.0...v1.20.1
+[1.20.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.19.2...v1.20.0
+[1.19.2]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.19.1...v1.19.2
+[1.19.1]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.19.0...v1.19.1
+[1.19.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.18.0...v1.19.0
+[1.18.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.17.0...v1.18.0
+[1.17.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.16.1...v1.17.0
+[1.16.1]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.16.0...v1.16.1
+[1.16.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.12.0...v1.13.0

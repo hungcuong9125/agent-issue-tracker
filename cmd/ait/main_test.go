@@ -10,12 +10,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
-	"unicode/utf8"
+	"time"
 
 	"github.com/ohnotnow/agent-issue-tracker/internal/ait"
 	_ "modernc.org/sqlite"
 )
+
+// TestMain clears CLAUDE_CODE_SESSION_ID so the read check (which only bites
+// when a session id is present) stays out of tests that are not about it.
+// The read-check tests set the variable explicitly with t.Setenv.
+func TestMain(m *testing.M) {
+	os.Unsetenv("CLAUDE_CODE_SESSION_ID")
+	os.Exit(m.Run())
+}
 
 // initResult decodes the JSON payload emitted by `ait init`.
 type initResult struct {
@@ -290,165 +299,6 @@ func TestCaseInsensitiveSearch(t *testing.T) {
 			t.Fatalf("expected 2 results for case-insensitive search, got %d", len(result.Issues))
 		}
 	})
-}
-
-func TestListPaginationCoversCreatedAtTiesExactlyOnce(t *testing.T) {
-	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "ties.db")
-
-	ctx := context.Background()
-	app, err := ait.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open failed: %v", err)
-	}
-
-	var created []ait.Issue
-	for i := 0; i < 9; i++ {
-		var issue ait.Issue
-		runJSONCommand(t, app, []string{"create", "--title", fmt.Sprintf("Tied issue %d", i)}, &issue)
-		created = append(created, issue)
-	}
-	if err := app.Close(); err != nil {
-		t.Fatalf("close before seeding timestamps: %v", err)
-	}
-
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open seed database: %v", err)
-	}
-	const tiedTimestamp = "2026-08-23T00:00:00Z"
-	if _, err := db.Exec(`UPDATE issues SET created_at = ?, updated_at = ?`, tiedTimestamp, tiedTimestamp); err != nil {
-		db.Close()
-		t.Fatalf("seed tied timestamps: %v", err)
-	}
-	// Give SQLite a valid alternative tie order. ORDER BY created_at alone is
-	// allowed to use this index, while the production query's id tiebreaker is
-	// not satisfied until the final sort key is included.
-	if _, err := db.Exec(`CREATE INDEX tied_created_at_public_id ON issues(created_at, public_id DESC)`); err != nil {
-		db.Close()
-		t.Fatalf("create tie-order index: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close seed database: %v", err)
-	}
-
-	app, err = ait.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("reopen failed: %v", err)
-	}
-	defer app.Close()
-
-	seen := make(map[string]int, len(created))
-	var pagedIDs []string
-	for offset := 0; offset < len(created); offset += 3 {
-		var page struct {
-			Issues []ait.IssueRef `json:"issues"`
-		}
-		runJSONCommand(t, app, []string{
-			"list", "--limit", "3", "--offset", fmt.Sprintf("%d", offset),
-		}, &page)
-		for _, issue := range page.Issues {
-			seen[issue.ID]++
-			pagedIDs = append(pagedIDs, issue.ID)
-		}
-	}
-
-	if len(seen) != len(created) {
-		t.Fatalf("paged list returned %d unique issues, want %d: %v", len(seen), len(created), seen)
-	}
-	for _, issue := range created {
-		if seen[issue.ID] != 1 {
-			t.Fatalf("issue %s appeared %d times, want exactly once", issue.ID, seen[issue.ID])
-		}
-	}
-	for i, issue := range created {
-		if pagedIDs[i] != issue.ID {
-			t.Fatalf("paged order at position %d was %s, want %s", i, pagedIDs[i], issue.ID)
-		}
-	}
-}
-
-func TestSortOrdersListAndSearchByCreationTime(t *testing.T) {
-	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "sort.db")
-	ctx := context.Background()
-	app, err := ait.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open failed: %v", err)
-	}
-
-	var created []ait.Issue
-	for _, title := range []string{"Sort issue A", "Sort issue B", "Sort issue C"} {
-		var issue ait.Issue
-		runJSONCommand(t, app, []string{"create", "--title", title}, &issue)
-		created = append(created, issue)
-	}
-	if err := app.Close(); err != nil {
-		t.Fatalf("close before seeding sort timestamps: %v", err)
-	}
-
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open sort database: %v", err)
-	}
-	timestamps := []string{
-		"2026-08-23T00:00:00Z",
-		"2026-08-23T02:00:00Z",
-		"2026-08-23T01:00:00Z",
-	}
-	for i, issue := range created {
-		if _, err := db.Exec(`UPDATE issues SET created_at = ?, updated_at = ? WHERE public_id = ?`, timestamps[i], timestamps[i], issue.ID); err != nil {
-			db.Close()
-			t.Fatalf("seed timestamp for %s: %v", issue.ID, err)
-		}
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close sort database: %v", err)
-	}
-
-	app, err = ait.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("reopen failed: %v", err)
-	}
-	defer app.Close()
-
-	assertOrder := func(command []string, want []string) {
-		t.Helper()
-		var result struct {
-			Issues []ait.Issue `json:"issues"`
-		}
-		runJSONCommand(t, app, command, &result)
-		if len(result.Issues) != len(want) {
-			t.Fatalf("%v returned %d issues, want %d", command, len(result.Issues), len(want))
-		}
-		for i, issue := range result.Issues {
-			if issue.ID != want[i] {
-				t.Fatalf("%v position %d was %s, want %s", command, i, issue.ID, want[i])
-			}
-		}
-	}
-
-	oldest := []string{created[0].ID, created[2].ID, created[1].ID}
-	newest := []string{created[1].ID, created[2].ID, created[0].ID}
-	assertOrder([]string{"list", "--long"}, oldest)
-	assertOrder([]string{"list", "--long", "--sort", "oldest"}, oldest)
-	assertOrder([]string{"list", "--long", "--sort", "newest"}, newest)
-	assertOrder([]string{"search", "Sort issue", "--sort", "oldest"}, oldest)
-	assertOrder([]string{"search", "Sort issue", "--sort", "newest"}, newest)
-
-	for _, command := range [][]string{
-		{"list", "--sort", "recent"},
-		{"search", "Sort issue", "--sort", "recent"},
-	} {
-		err := app.Run(ctx, command)
-		var cliErr *ait.CLIError
-		if !errors.As(err, &cliErr) {
-			t.Fatalf("%v returned %v, want CLIError", command, err)
-		}
-		if cliErr.Code != "usage" || cliErr.ExitCode != 64 {
-			t.Fatalf("%v returned code=%s exit=%d, want usage/64", command, cliErr.Code, cliErr.ExitCode)
-		}
-	}
 }
 
 func TestSubcommandHelp(t *testing.T) {
@@ -1814,6 +1664,43 @@ func TestListTreeThreeLevels(t *testing.T) {
 	})
 }
 
+// The renderers used to start only from issues with no parent, so a child
+// whose parent was filtered out (by --parent, or by being closed) vanished.
+func TestListHumanAndTreeShowChildrenWhoseParentIsFilteredOut(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		var epic, task, sub ait.Issue
+		runJSONCommand(t, a, []string{"create", "--title", "Epic", "--type", "epic"}, &epic)
+		runJSONCommand(t, a, []string{"create", "--title", "Task", "--parent", epic.ID}, &task)
+		runJSONCommand(t, a, []string{"create", "--title", "Sub", "--parent", task.ID}, &sub)
+
+		render := func(args ...string) string {
+			return captureStdout(t, func() {
+				if err := a.Run(ctx, args); err != nil {
+					t.Fatalf("%v failed: %v", args, err)
+				}
+			})
+		}
+
+		for _, mode := range []string{"--human", "--tree"} {
+			out := render("list", "--parent", epic.ID, mode)
+			if !strings.Contains(out, task.ID) || !strings.Contains(out, "Task") {
+				t.Fatalf("list --parent %s: expected %s in output:\n%s", mode, task.ID, out)
+			}
+		}
+
+		runJSONCommand[ait.IssueRef](t, a, []string{"close", epic.ID}, nil)
+		for _, mode := range []string{"--human", "--tree"} {
+			out := render("list", mode)
+			if !strings.Contains(out, task.ID) || !strings.Contains(out, "Sub") {
+				t.Fatalf("list %s with closed parent: expected %s and its child in output:\n%s", mode, task.ID, out)
+			}
+			if strings.Contains(out, "Epic") {
+				t.Fatalf("list %s: closed epic should stay hidden:\n%s", mode, out)
+			}
+		}
+	})
+}
+
 func TestListHumanAndTreeMutuallyExclusive(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
 		err := runExpectError(t, a, []string{"list", "--human", "--tree"})
@@ -2122,6 +2009,93 @@ func TestClaimAlreadyClaimedReturnsConflict(t *testing.T) {
 	})
 }
 
+// raceForClaim has agents on separate connections to one database file race
+// to claim the same issue, round after round, and checks exactly one wins
+// each time while the rest get a conflict. With setsPriority, each agent's
+// args also set priority P<agent%5>, and only the winner's may stick.
+func raceForClaim(t *testing.T, setsPriority bool, claimArgs func(id string, agent int) []string) {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "race.db")
+	const agents, rounds = 8, 10
+
+	apps := make([]*ait.App, agents)
+	for i := range apps {
+		a, err := ait.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		t.Cleanup(func() { a.Close() })
+		apps[i] = a
+	}
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+
+	for round := 0; round < rounds; round++ {
+		var created ait.IssueRef
+		runJSONCommand(t, apps[0], []string{"create", "--title", fmt.Sprintf("Contested %d", round)}, &created)
+
+		errs := make([]error, agents)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		origStdout := os.Stdout
+		os.Stdout = devNull
+		for i, a := range apps {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[i] = a.Run(ctx, claimArgs(created.ID, i))
+			}()
+		}
+		close(start)
+		wg.Wait()
+		os.Stdout = origStdout
+
+		winner := -1
+		for i, err := range errs {
+			var cliErr *ait.CLIError
+			switch {
+			case err == nil && winner >= 0:
+				t.Fatalf("round %d: agents %d and %d both claimed %s", round, winner, i, created.ID)
+			case err == nil:
+				winner = i
+			case !errors.As(err, &cliErr) || cliErr.Code != "conflict":
+				t.Fatalf("round %d: agent %d: expected a conflict, got %v", round, i, err)
+			}
+		}
+		if winner < 0 {
+			t.Fatalf("round %d: nobody claimed %s", round, created.ID)
+		}
+
+		var shown ait.ShowResponse
+		runJSONCommand(t, apps[0], []string{"show", created.ID}, &shown)
+		want := fmt.Sprintf("agent-%d", winner)
+		if shown.Issue.ClaimedBy == nil || *shown.Issue.ClaimedBy != want {
+			t.Fatalf("round %d: expected claim by %s, got %v", round, want, shown.Issue.ClaimedBy)
+		}
+		if wantPriority := fmt.Sprintf("P%d", winner%5); setsPriority && shown.Issue.Priority != wantPriority {
+			t.Fatalf("round %d: a losing agent changed priority: want %s, got %s", round, wantPriority, shown.Issue.Priority)
+		}
+	}
+}
+
+func TestConcurrentClaimsHaveOneWinner(t *testing.T) {
+	raceForClaim(t, false, func(id string, agent int) []string {
+		return []string{"claim", id, fmt.Sprintf("agent-%d", agent)}
+	})
+}
+
+func TestConcurrentUpdateClaimsHaveOneWinner(t *testing.T) {
+	raceForClaim(t, true, func(id string, agent int) []string {
+		return []string{"update", id, "--claim", fmt.Sprintf("agent-%d", agent), "--priority", fmt.Sprintf("P%d", agent%5)}
+	})
+}
+
 func TestClaimVisibleInShow(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
 		var created ait.Issue
@@ -2237,6 +2211,116 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	}
 	if listed.Issues[0].Title != "Survives reopen" {
 		t.Fatalf("unexpected title: %s", listed.Issues[0].Title)
+	}
+}
+
+// rewindSchema builds a database at the latest schema, then runs stmts and
+// records version as if the later migrations had not been applied yet.
+func rewindSchema(t *testing.T, version int, stmts ...string) string {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "rewound.db")
+	a, err := ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	a.Close()
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer db.Close()
+	for _, stmt := range append(stmts, fmt.Sprintf(`UPDATE schema_version SET version = %d WHERE id = 1`, version)) {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	return dbPath
+}
+
+func schemaVersion(t *testing.T, dbPath string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.QueryRow(`SELECT version FROM schema_version WHERE id = 1`).Scan(&version); err != nil {
+		t.Fatalf("read schema version: %v", err)
+	}
+	return version
+}
+
+// A failed migration must not take the ones before it down with it: each
+// step records its own version, so a retry resumes after the last success.
+func TestFailedMigrationKeepsEarlierStepsRecorded(t *testing.T) {
+	ctx := context.Background()
+	// Back at 5 with migration 6 undone, but migration 7's column left in
+	// place so that 7 fails.
+	dbPath := rewindSchema(t, 5, `DROP TABLE issue_aliases`)
+
+	if _, err := ait.Open(ctx, dbPath); err == nil {
+		t.Fatal("expected migration 7 to fail")
+	}
+	if got := schemaVersion(t, dbPath); got != 6 {
+		t.Fatalf("expected migration 6 to be recorded, got version %d", got)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE issues DROP COLUMN last_child_number`); err != nil {
+		t.Fatalf("drop column: %v", err)
+	}
+	db.Close()
+
+	a, err := ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("retry should resume at migration 7, got: %v", err)
+	}
+	a.Close()
+	if got := schemaVersion(t, dbPath); got != 7 {
+		t.Fatalf("expected version 7 after retry, got %d", got)
+	}
+}
+
+// Several agents starting at once after an upgrade all see migrations
+// pending; only one may apply each, and the rest must open cleanly.
+func TestConcurrentOpensApplyEachMigrationOnce(t *testing.T) {
+	ctx := context.Background()
+	for round := 0; round < 5; round++ {
+		dbPath := rewindSchema(t, 6, `ALTER TABLE issues DROP COLUMN last_child_number`)
+
+		const agents = 8
+		errs := make([]error, agents)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				a, err := ait.Open(ctx, dbPath)
+				if err == nil {
+					a.Close()
+				}
+				errs[i] = err
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d: agent %d failed to open: %v", round, i, err)
+			}
+		}
+		if got := schemaVersion(t, dbPath); got != 7 {
+			t.Fatalf("round %d: expected version 7, got %d", round, got)
+		}
 	}
 }
 
@@ -2502,6 +2586,51 @@ func TestFlushDryRunDoesNotDelete(t *testing.T) {
 	})
 }
 
+// The flag package stops at the first positional word, so a stray word used
+// to drop every flag after it silently: `flush preview --dry-run` flushed.
+func TestStrayArgumentsAreRefusedBeforeActing(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		var done ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Done"}, &done)
+		runJSONCommand[ait.IssueRef](t, a, []string{"close", done.ID}, nil)
+
+		for _, args := range [][]string{
+			{"flush", "preview", "--dry-run"},
+			{"flush", "--dry-run", "preview"},
+			{"log", "recent", "--last", "1"},
+			{"log", "purge", "old", "--full"},
+			{"create", "stray", "--title", "Never created"},
+			{"create", "--title", "Never created", "stray"},
+			{"update", done.ID, "stray", "--title", "Renamed"},
+			{"list", "open"},
+			{"ready", "stray"},
+			{"init", "stray"},
+		} {
+			err := runExpectError(t, a, args)
+			var cliErr *ait.CLIError
+			if !errors.As(err, &cliErr) || cliErr.Code != "usage" {
+				t.Errorf("%v: expected a usage error, got %v", args, err)
+			}
+		}
+
+		var listed struct {
+			Issues []ait.IssueRef `json:"issues"`
+		}
+		runJSONCommand(t, a, []string{"list", "--all"}, &listed)
+		if len(listed.Issues) != 1 || listed.Issues[0].Title != "Done" {
+			t.Fatalf("expected only the untouched closed issue, got %+v", listed.Issues)
+		}
+	})
+}
+
+func TestSelfUpdateRefusesStrayArguments(t *testing.T) {
+	err := ait.RunSelfUpdate([]string{"check"})
+	var cliErr *ait.CLIError
+	if !errors.As(err, &cliErr) || cliErr.Code != "usage" {
+		t.Fatalf("expected a usage error, got %v", err)
+	}
+}
+
 func TestFlushSkipsClosedEpicWithOpenChildren(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
 		var epic ait.Issue
@@ -2655,6 +2784,32 @@ func TestUpdateHumanEditsTitleAndDescription(t *testing.T) {
 		}
 		if !strings.Contains(string(seed), "Original body") {
 			t.Fatalf("expected editor to be seeded with current description, got:\n%s", seed)
+		}
+	})
+}
+
+// Tweaking just the title in the editor must leave a Markdown body exactly
+// as it was, headings and code-block comments included.
+func TestUpdateHumanTitleTweakKeepsMarkdownBody(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		body := "## Acceptance criteria\n\n- It works\n\n```sh\n# install first\nmake\n```"
+		var created ait.Issue
+		runJSONCommand(t, a, []string{"create", "--title", "Old title", "--description", body}, &created)
+
+		script := filepath.Join(t.TempDir(), "editor.sh")
+		retitle := "#!/bin/sh\n{ echo 'New title'; tail -n +2 \"$1\"; } > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n"
+		if err := os.WriteFile(script, []byte(retitle), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		t.Setenv("EDITOR", script)
+
+		var updated ait.Issue
+		runJSONCommand(t, a, []string{"update", created.ID, "--human", "--long"}, &updated)
+		if updated.Title != "New title" {
+			t.Fatalf("expected title %q, got %q", "New title", updated.Title)
+		}
+		if updated.Description != body {
+			t.Fatalf("expected body unchanged:\n%s\ngot:\n%s", body, updated.Description)
 		}
 	})
 }
@@ -3599,708 +3754,597 @@ func TestDeleteNotFound(t *testing.T) {
 	})
 }
 
-func createListFixture(t *testing.T, a *ait.App, n int) []ait.Issue {
-	t.Helper()
+// Child IDs are handed out once at create time. Deleting a child must not
+// shift its later siblings down on the next Open, or old references (notes,
+// commits) would silently point at a different issue.
+func TestDeleteKeepsSiblingIDsAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "sticky.db")
 
-	created := make([]ait.Issue, 0, n)
-	for i := 1; i <= n; i++ {
-		var iss ait.Issue
-		runJSONCommand(t, a, []string{"create", "--title", fmt.Sprintf("Fixture issue %02d", i)}, &iss)
-		created = append(created, iss)
+	a, err := ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
 	}
-	return created
+	var epic ait.Issue
+	runJSONCommand(t, a, []string{"create", "--title", "Epic", "--type", "epic"}, &epic)
+	var first, second, third ait.Issue
+	runJSONCommand(t, a, []string{"create", "--title", "First", "--parent", epic.ID}, &first)
+	runJSONCommand(t, a, []string{"create", "--title", "Second", "--parent", epic.ID}, &second)
+	runJSONCommand(t, a, []string{"create", "--title", "Third", "--parent", epic.ID}, &third)
+	runJSONCommand[map[string]any](t, a, []string{"delete", first.ID, "--force"}, nil)
+	a.Close()
+
+	a, err = ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer a.Close()
+
+	var shown ait.ShowResponse
+	runJSONCommand(t, a, []string{"show", second.ID}, &shown)
+	if shown.Issue.Title != "Second" {
+		t.Fatalf("expected %s to still be Second after reopen, got %q", second.ID, shown.Issue.Title)
+	}
+	runJSONCommand(t, a, []string{"show", third.ID}, &shown)
+	if shown.Issue.Title != "Third" {
+		t.Fatalf("expected %s to still be Third after reopen, got %q", third.ID, shown.Issue.Title)
+	}
 }
 
-func TestListPaginationLimitOnly(t *testing.T) {
+// After a gap opens up, a new child takes the next number after the highest
+// existing one rather than colliding with a sibling.
+func TestCreateChildAfterDeleteUsesNextFreeNumber(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		createListFixture(t, a, 7)
+		var epic ait.Issue
+		runJSONCommand(t, a, []string{"create", "--title", "Epic", "--type", "epic"}, &epic)
+		var first ait.Issue
+		runJSONCommand(t, a, []string{"create", "--title", "First", "--parent", epic.ID}, &first)
+		runJSONCommand[ait.Issue](t, a, []string{"create", "--title", "Second", "--parent", epic.ID}, nil)
+		runJSONCommand[map[string]any](t, a, []string{"delete", first.ID, "--force"}, nil)
 
-		var result struct {
-			Issues     []ait.Issue `json:"issues"`
-			TotalCount int         `json:"total_count"`
-			HasMore    bool        `json:"has_more"`
-		}
-		runJSONCommand(t, a, []string{"list", "--limit", "3"}, &result)
-
-		if len(result.Issues) != 3 {
-			t.Fatalf("expected 3 issues with --limit 3, got %d", len(result.Issues))
-		}
-		if result.TotalCount != 7 {
-			t.Fatalf("expected total_count=7, got %d", result.TotalCount)
-		}
-		if !result.HasMore {
-			t.Fatal("expected has_more=true")
-		}
-		for i, iss := range result.Issues {
-			if iss.Title != fmt.Sprintf("Fixture issue %02d", i+1) {
-				t.Fatalf("expected issue %d in creation order, got %q", i+1, iss.Title)
-			}
+		var created ait.Issue
+		runJSONCommand(t, a, []string{"create", "--title", "Third", "--parent", epic.ID}, &created)
+		if created.ID != epic.ID+".3" {
+			t.Fatalf("expected new child %s.3, got %s", epic.ID, created.ID)
 		}
 	})
 }
 
-func TestListPaginationOffsetCombos(t *testing.T) {
+// Deleting the only child leaves no sibling to remember its number, so the
+// parent must, and must keep remembering it across a reopen.
+func TestDeletingOnlyChildDoesNotFreeItsNumber(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "only-child.db")
+
+	a, err := ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	var epic, only ait.Issue
+	runJSONCommand(t, a, []string{"create", "--title", "Epic", "--type", "epic"}, &epic)
+	runJSONCommand(t, a, []string{"create", "--title", "Only", "--parent", epic.ID}, &only)
+	runJSONCommand[map[string]any](t, a, []string{"delete", only.ID, "--force"}, nil)
+	a.Close()
+
+	a, err = ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer a.Close()
+
+	var created ait.IssueRef
+	runJSONCommand(t, a, []string{"create", "--title", "Replacement", "--parent", epic.ID}, &created)
+	if created.ID != epic.ID+".2" {
+		t.Fatalf("expected %s.2, got %s", epic.ID, created.ID)
+	}
+	if err := runExpectError(t, a, []string{"show", only.ID}); err == nil {
+		t.Fatalf("expected deleted %s to stay not found", only.ID)
+	}
+}
+
+func TestDeletingHighestChildDoesNotFreeItsNumber(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		createListFixture(t, a, 7)
+		var epic, second ait.Issue
+		runJSONCommand(t, a, []string{"create", "--title", "Epic", "--type", "epic"}, &epic)
+		runJSONCommand[ait.Issue](t, a, []string{"create", "--title", "First", "--parent", epic.ID}, nil)
+		runJSONCommand(t, a, []string{"create", "--title", "Second", "--parent", epic.ID}, &second)
+		runJSONCommand[map[string]any](t, a, []string{"delete", second.ID, "--force"}, nil)
 
-		// Mid-list page.
-		var mid struct {
-			Issues     []ait.Issue `json:"issues"`
-			TotalCount int         `json:"total_count"`
-			HasMore    bool        `json:"has_more"`
-		}
-		runJSONCommand(t, a, []string{"list", "--limit", "3", "--offset", "2"}, &mid)
-		if len(mid.Issues) != 3 {
-			t.Fatalf("expected 3 issues, got %d", len(mid.Issues))
-		}
-		if mid.Issues[0].Title != "Fixture issue 03" {
-			t.Fatalf("expected first item to be issue 03, got %q", mid.Issues[0].Title)
-		}
-		if mid.TotalCount != 7 || !mid.HasMore {
-			t.Fatalf("expected total_count=7 has_more=true, got %d %v", mid.TotalCount, mid.HasMore)
-		}
-
-		// Page landing exactly at the end.
-		var end struct {
-			Issues     []ait.Issue `json:"issues"`
-			TotalCount int         `json:"total_count"`
-			HasMore    bool        `json:"has_more"`
-		}
-		runJSONCommand(t, a, []string{"list", "--limit", "3", "--offset", "5"}, &end)
-		if len(end.Issues) != 2 {
-			t.Fatalf("expected 2 issues on final partial page, got %d", len(end.Issues))
-		}
-		if end.TotalCount != 7 || end.HasMore {
-			t.Fatalf("expected total_count=7 has_more=false, got %d %v", end.TotalCount, end.HasMore)
-		}
-
-		// Offset past the end: empty page.
-		var past struct {
-			Issues     []ait.Issue `json:"issues"`
-			TotalCount int         `json:"total_count"`
-			HasMore    bool        `json:"has_more"`
-		}
-		runJSONCommand(t, a, []string{"list", "--limit", "3", "--offset", "7"}, &past)
-		if len(past.Issues) != 0 {
-			t.Fatalf("expected empty page past the end, got %d issues", len(past.Issues))
-		}
-		if past.TotalCount != 7 || past.HasMore {
-			t.Fatalf("expected total_count=7 has_more=false, got %d %v", past.TotalCount, past.HasMore)
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Third", "--parent", epic.ID}, &created)
+		if created.ID != epic.ID+".3" {
+			t.Fatalf("expected %s.3, got %s", epic.ID, created.ID)
 		}
 	})
 }
 
-func TestListPaginationLongPath(t *testing.T) {
+func TestUpdateRefusesEmptyDescription(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		createListFixture(t, a, 5)
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Keep me", "--description", "precious body"}, &created)
 
-		output := captureStdout(t, func() {
-			if err := a.Run(ctx, []string{"list", "--long", "--limit", "2", "--offset", "4"}); err != nil {
-				t.Fatalf("run failed: %v", err)
-			}
-		})
-
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(output), &payload); err != nil {
-			t.Fatalf("failed to decode JSON output %q: %v", output, err)
-		}
-		issues, ok := payload["issues"].([]any)
-		if !ok {
-			t.Fatalf("expected issues array in %q", output)
-		}
-		if len(issues) != 1 {
-			t.Fatalf("expected 1 issue on the last page, got %d", len(issues))
-		}
-		if payload["total_count"] != float64(5) {
-			t.Fatalf("expected total_count=5, got %v", payload["total_count"])
-		}
-		if payload["has_more"] != false {
-			t.Fatalf("expected has_more=false, got %v", payload["has_more"])
-		}
-	})
-}
-
-func TestListWithoutPaginationKeepsOriginalShape(t *testing.T) {
-	testApp(t, func(ctx context.Context, a *ait.App) {
-		createListFixture(t, a, 3)
-
-		// Default filter path: exactly issues + hidden_count, no pagination keys.
-		output := captureStdout(t, func() {
-			if err := a.Run(ctx, []string{"list"}); err != nil {
-				t.Fatalf("run failed: %v", err)
-			}
-		})
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(output), &payload); err != nil {
-			t.Fatalf("failed to decode JSON output %q: %v", output, err)
-		}
-		if len(payload) != 2 {
-			t.Fatalf("expected exactly issues+hidden_count keys, got %v", payload)
-		}
-		if _, ok := payload["issues"]; !ok {
-			t.Fatal("expected issues key")
-		}
-		if _, ok := payload["hidden_count"]; !ok {
-			t.Fatal("expected hidden_count key")
-		}
-		if strings.Contains(output, "total_count") || strings.Contains(output, "has_more") {
-			t.Fatalf("pagination keys leaked into unpaginated response: %s", output)
-		}
-
-		// --all path: exactly issues only.
-		output = captureStdout(t, func() {
-			if err := a.Run(ctx, []string{"list", "--all"}); err != nil {
-				t.Fatalf("run failed: %v", err)
-			}
-		})
-		payload = nil
-		if err := json.Unmarshal([]byte(output), &payload); err != nil {
-			t.Fatalf("failed to decode JSON output %q: %v", output, err)
-		}
-		if len(payload) != 1 {
-			t.Fatalf("expected exactly issues key for --all, got %v", payload)
-		}
-		if strings.Contains(output, "total_count") || strings.Contains(output, "has_more") {
-			t.Fatalf("pagination keys leaked into unpaginated --all response: %s", output)
-		}
-	})
-}
-
-func TestListPaginationInvalidFlags(t *testing.T) {
-	testApp(t, func(ctx context.Context, a *ait.App) {
-		cases := [][]string{
-			{"list", "--limit", "0"},
-			{"list", "--limit", "-1"},
-			{"list", "--offset", "-1"},
-			{"list", "--offset", "5"},
-			{"list", "--limit", "3", "--offset", "-2"},
-		}
-		for _, args := range cases {
+		for _, args := range [][]string{
+			{"update", created.ID, "--description", ""},
+			{"update", created.ID, "--description", "   \n"},
+		} {
 			err := runExpectError(t, a, args)
-			if err == nil {
-				t.Fatalf("expected usage error for %v", args)
-			}
 			var cliErr *ait.CLIError
-			if !errors.As(err, &cliErr) {
-				t.Fatalf("expected *ait.CLIError for %v, got %v", args, err)
+			if !errors.As(err, &cliErr) || cliErr.Code != "validation" {
+				t.Fatalf("%v: expected validation error, got %v", args, err)
 			}
-			if cliErr.Code != "usage" {
-				t.Fatalf("expected usage error code for %v, got %q", args, cliErr.Code)
-			}
+		}
+
+		emptyFile := filepath.Join(t.TempDir(), "empty.txt")
+		if err := os.WriteFile(emptyFile, []byte("\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runExpectError(t, a, []string{"update", created.ID, "--description", "@" + emptyFile}); err == nil {
+			t.Fatal("expected @file with empty contents to be refused")
+		}
+
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", created.ID}, &shown)
+		if shown.Issue.Description != "precious body" {
+			t.Fatalf("description was changed: %q", shown.Issue.Description)
 		}
 	})
 }
 
-func TestListTreeRejectsPagination(t *testing.T) {
+func TestUpdateRefusesLargeShrinkWithoutForce(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		createListFixture(t, a, 3)
+		long := strings.Repeat("A long and detailed description. ", 10) // ~330 chars
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Spec", "--description", long}, &created)
 
-		// --tree with only --offset trips the "--offset requires --limit"
-		// check first; either usage error is acceptable.
-		err := runExpectError(t, a, []string{"list", "--tree", "--offset", "1"})
-		if err == nil {
-			t.Fatal("expected usage error for tree + offset")
-		}
+		err := runExpectError(t, a, []string{"update", created.ID, "--description", "short summary"})
 		var cliErr *ait.CLIError
-		if !errors.As(err, &cliErr) || cliErr.Code != "usage" {
-			t.Fatalf("expected usage error for [list --tree --offset 1], got %v", err)
+		if !errors.As(err, &cliErr) || cliErr.Code != "shrink" {
+			t.Fatalf("expected shrink error, got %v", err)
 		}
-		for _, args := range [][]string{
-			{"list", "--tree", "--limit", "2"},
-			{"list", "--tree", "--limit", "2", "--offset", "1"},
-		} {
+		if !strings.Contains(cliErr.Message, "--force") {
+			t.Fatalf("refusal should name --force: %s", cliErr.Message)
+		}
+
+		// Growing, or a modest trim, is never questioned.
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--description", long + "One more sentence."}, nil)
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--description", strings.Repeat("A long and detailed description. ", 7)}, nil)
+
+		// A short existing body can be replaced by anything.
+		var small ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Stub", "--description", "todo: write this up properly"}, &small)
+		runJSONCommand[any](t, a, []string{"update", small.ID, "--description", "x"}, nil)
+
+		// --force allows the deliberate rewrite.
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--description", "short summary", "--force"}, nil)
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", created.ID}, &shown)
+		if shown.Issue.Description != "short summary" {
+			t.Fatalf("forced rewrite not applied: %q", shown.Issue.Description)
+		}
+	})
+}
+
+func TestReadCheckIgnoredWithoutSessionID(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Human edit"}, &created)
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--title", "Renamed without a show"}, nil)
+		runJSONCommand[any](t, a, []string{"close", created.ID, "--note", "done"}, nil)
+	})
+}
+
+func TestReadCheckRefusesUnshownIssueInSession(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Agent edit", "--description", "body"}, &created)
+
+		expectUnread := func(args ...string) {
+			t.Helper()
 			err := runExpectError(t, a, args)
-			if err == nil {
-				t.Fatalf("expected usage error for %v", args)
-			}
 			var cliErr *ait.CLIError
-			if !errors.As(err, &cliErr) {
-				t.Fatalf("expected *ait.CLIError for %v, got %v", args, err)
+			if !errors.As(err, &cliErr) || cliErr.Code != "unread" {
+				t.Fatalf("%v: expected unread error, got %v", args, err)
 			}
-			if cliErr.Code != "usage" || !strings.Contains(cliErr.Message, "--tree") {
-				t.Fatalf("expected tree/pagination usage error for %v, got %q", args, cliErr.Message)
+			if !strings.Contains(cliErr.Message, "--dangerously-skip-read-check") {
+				t.Fatalf("refusal should name the override flag: %s", cliErr.Message)
 			}
 		}
+		expectUnread("update", created.ID, "--title", "Blind rename")
+		expectUnread("update", created.ID, "--description", "blind rewrite")
+		expectUnread("close", created.ID, "--note", "blind close")
+		expectUnread("cancel", created.ID, "--reason", "blind cancel")
+
+		// Status, priority and claim changes are not body writes and pass.
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--priority", "P1", "--status", "in_progress"}, nil)
+		// A plain close with no note is not guarded either.
+		var other ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Plain close"}, &other)
+		runJSONCommand[any](t, a, []string{"close", other.ID}, nil)
+
+		// The override flag works on every guarded command.
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--title", "Forced rename", "--dangerously-skip-read-check"}, nil)
+		runJSONCommand[any](t, a, []string{"close", created.ID, "--dangerously-skip-read-check", "--note", "forced"}, nil)
 	})
 }
 
-func TestListHumanPagination(t *testing.T) {
+func TestReadCheckPassesAfterShowInSameSession(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-a")
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		fixtures := createListFixture(t, a, 5)
-
-		output := captureStdout(t, func() {
-			if err := a.Run(ctx, []string{"list", "--human", "--limit", "2", "--offset", "1"}); err != nil {
-				t.Fatalf("run failed: %v", err)
-			}
-		})
-
-		// Only the second and third fixture issues should appear.
-		for i, iss := range fixtures {
-			shown := strings.Contains(output, iss.ID)
-			if i == 1 || i == 2 {
-				if !shown {
-					t.Fatalf("expected issue %s in paginated human output", iss.ID)
-				}
-			} else if shown {
-				t.Fatalf("did not expect issue %s in paginated human output", iss.ID)
-			}
-		}
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Agent edit", "--description", "body"}, &created)
+		runJSONCommand[any](t, a, []string{"show", created.ID}, nil)
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--title", "Read then renamed"}, nil)
+		runJSONCommand[any](t, a, []string{"close", created.ID, "--note", "read then closed"}, nil)
 	})
 }
 
-func TestSearchPagination(t *testing.T) {
+func TestReadCheckRefusesShowFromAnotherSession(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test.db")
+	ctx := context.Background()
+
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+	app, err := ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created ait.IssueRef
+	runJSONCommand(t, app, []string{"create", "--title", "Shared", "--description", "body"}, &created)
+	runJSONCommand[any](t, app, []string{"show", created.ID}, nil)
+	app.Close()
+
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-b")
+	app, err = ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	runErr := runExpectError(t, app, []string{"update", created.ID, "--title", "From B"})
+	var cliErr *ait.CLIError
+	if !errors.As(runErr, &cliErr) || cliErr.Code != "unread" {
+		t.Fatalf("expected unread error, got %v", runErr)
+	}
+	if !strings.Contains(cliErr.Message, "by a different session") {
+		t.Fatalf("expected the different-session reason, got: %s", cliErr.Message)
+	}
+}
+
+func TestReadCheckExpiresAfterWindow(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test.db")
+	ctx := context.Background()
+
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+	app, err := ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	var created ait.IssueRef
+	runJSONCommand(t, app, []string{"create", "--title", "Stale", "--description", "body"}, &created)
+	runJSONCommand[any](t, app, []string{"show", created.ID}, nil)
+
+	// Backdate the show to just outside the window.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stale := time.Now().UTC().Add(-ait.ShownWindow - time.Minute).Format(time.RFC3339)
+	if _, err := db.Exec(`UPDATE issues SET shown_at = ? WHERE public_id = ?`, stale, created.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	runErr := runExpectError(t, app, []string{"update", created.ID, "--title", "Too late"})
+	var cliErr *ait.CLIError
+	if !errors.As(runErr, &cliErr) || cliErr.Code != "unread" {
+		t.Fatalf("expected unread error, got %v", runErr)
+	}
+	if !strings.Contains(cliErr.Message, "more than") {
+		t.Fatalf("expected the expiry reason, got: %s", cliErr.Message)
+	}
+
+	// A fresh show restores access.
+	runJSONCommand[any](t, app, []string{"show", created.ID}, nil)
+	runJSONCommand[any](t, app, []string{"update", created.ID, "--title", "Fresh look"}, nil)
+}
+
+func TestDescriptionFromStdinDash(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		runJSONCommand[ait.Issue](t, a, []string{"create", "--title", "Auth flow one"}, nil)
-		runJSONCommand[ait.Issue](t, a, []string{"create", "--title", "Auth flow two"}, nil)
-		runJSONCommand[ait.Issue](t, a, []string{"create", "--title", "Auth flow three"}, nil)
-		runJSONCommand[ait.Issue](t, a, []string{"create", "--title", "Unrelated task"}, nil)
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Stdin", "--description", "old body"}, &created)
 
-		var page1 struct {
-			Issues     []ait.Issue `json:"issues"`
-			TotalCount int         `json:"total_count"`
-			HasMore    bool        `json:"has_more"`
-		}
-		runJSONCommand(t, a, []string{"search", "auth", "--limit", "2"}, &page1)
-		if len(page1.Issues) != 2 {
-			t.Fatalf("expected 2 results, got %d", len(page1.Issues))
-		}
-		if page1.TotalCount != 3 {
-			t.Fatalf("expected total_count=3 (only matching rows), got %d", page1.TotalCount)
-		}
-		if !page1.HasMore {
-			t.Fatal("expected has_more=true")
+		withStdin(t, "new body from heredoc\n")
+		runJSONCommand[any](t, a, []string{"update", created.ID, "--description", "-"}, nil)
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", created.ID}, &shown)
+		if shown.Issue.Description != "new body from heredoc" {
+			t.Fatalf("stdin description not applied: %q", shown.Issue.Description)
 		}
 
-		var page2 struct {
-			Issues     []ait.Issue `json:"issues"`
-			TotalCount int         `json:"total_count"`
-			HasMore    bool        `json:"has_more"`
-		}
-		runJSONCommand(t, a, []string{"search", "auth", "--limit", "2", "--offset", "2"}, &page2)
-		if len(page2.Issues) != 1 {
-			t.Fatalf("expected 1 result on last page, got %d", len(page2.Issues))
-		}
-		if page2.TotalCount != 3 || page2.HasMore {
-			t.Fatalf("expected total_count=3 has_more=false, got %d %v", page2.TotalCount, page2.HasMore)
-		}
-
-		// Unpaginated search keeps the original shape.
-		output := captureStdout(t, func() {
-			if err := a.Run(ctx, []string{"search", "auth"}); err != nil {
-				t.Fatalf("run failed: %v", err)
-			}
-		})
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(output), &payload); err != nil {
-			t.Fatalf("failed to decode JSON output %q: %v", output, err)
-		}
-		if len(payload) != 1 {
-			t.Fatalf("expected exactly issues key, got %v", payload)
-		}
-		if strings.Contains(output, "total_count") || strings.Contains(output, "has_more") {
-			t.Fatalf("pagination keys leaked into unpaginated search response: %s", output)
-		}
-
-		// Invalid pagination flags produce usage errors.
-		for _, args := range [][]string{
-			{"search", "auth", "--limit", "0"},
-			{"search", "auth", "--limit", "-3"},
-			{"search", "auth", "--offset", "-1"},
-			{"search", "auth", "--offset", "2"},
-		} {
-			err := runExpectError(t, a, args)
-			if err == nil {
-				t.Fatalf("expected usage error for %v", args)
-			}
-			var cliErr *ait.CLIError
-			if !errors.As(err, &cliErr) {
-				t.Fatalf("expected *ait.CLIError for %v, got %v", args, err)
-			}
-			if cliErr.Code != "usage" {
-				t.Fatalf("expected usage error code for %v, got %q", args, cliErr.Code)
-			}
+		// The empty-heredoc mistake is refused rather than blanking the body.
+		withStdin(t, "")
+		err := runExpectError(t, a, []string{"update", created.ID, "--description", "-"})
+		var cliErr *ait.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code != "validation" {
+			t.Fatalf("expected validation error for empty stdin, got %v", err)
 		}
 	})
 }
 
-// --- ait list --tree/--human: id parity and UTF-8 safe titles ---
-
-type displayFixtureIssues struct {
-	initiative  ait.Issue
-	epic        ait.Issue // closed, child of initiative
-	openTask    ait.Issue // in_progress, child of epic
-	subtask     ait.Issue // open, child of openTask
-	closedTask  ait.Issue // closed, child of epic
-	openSub     ait.Issue // open, child of closedTask
-	epicDone    ait.Issue // closed top-level epic
-	priorityOne ait.Issue // open P1 top-level task
-
-	cancelledEpic ait.Issue // cancelled top-level epic
-	cancelledTask ait.Issue // in_progress, child of cancelledEpic
-}
-
-// createDisplayFixture builds a hierarchy where open issues sit under parents
-// that the default, --status and --parent filters exclude, which is exactly the
-// case the display formatters used to drop silently.
-func createDisplayFixture(t *testing.T, a *ait.App) displayFixtureIssues {
+// withStdin replaces os.Stdin with a pipe holding content for the rest of the test.
+func withStdin(t *testing.T, content string) {
 	t.Helper()
-	var f displayFixtureIssues
-
-	runJSONCommand(t, a, []string{"create", "--title", "Vision", "--type", "initiative"}, &f.initiative)
-	runJSONCommand(t, a, []string{"create", "--title", "Foundation epic", "--type", "epic", "--parent", f.initiative.ID}, &f.epic)
-	runJSONCommand(t, a, []string{"create", "--title", "Wire the sync loop", "--parent", f.epic.ID}, &f.openTask)
-	runJSONCommand[ait.Issue](t, a, []string{"update", f.openTask.ID, "--status", "in_progress"}, nil)
-	runJSONCommand(t, a, []string{"create", "--title", "Handle retry", "--parent", f.openTask.ID}, &f.subtask)
-	runJSONCommand(t, a, []string{"create", "--title", "Retire legacy", "--parent", f.epic.ID}, &f.closedTask)
-	runJSONCommand(t, a, []string{"create", "--title", "Port legacy fixtures", "--parent", f.closedTask.ID}, &f.openSub)
-	runJSONCommand(t, a, []string{"create", "--title", "Shipped epic", "--type", "epic"}, &f.epicDone)
-	runJSONCommand(t, a, []string{"create", "--title", "Fix P1 regression", "--priority", "P1"}, &f.priorityOne)
-
-	for _, iss := range []ait.Issue{f.epic, f.closedTask, f.epicDone} {
-		runJSONCommand[ait.Issue](t, a, []string{"close", iss.ID}, nil)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// A cancelled parent is filtered out like a closed one, so its still-active
-	// child has to be promoted too.
-	runJSONCommand(t, a, []string{"create", "--title", "Abandoned plan", "--type", "epic"}, &f.cancelledEpic)
-	runJSONCommand(t, a, []string{"create", "--title", "Salvage the retry queue", "--parent", f.cancelledEpic.ID}, &f.cancelledTask)
-	runJSONCommand[ait.Issue](t, a, []string{"update", f.cancelledTask.ID, "--status", "in_progress"}, nil)
-	runJSONCommand[ait.Issue](t, a, []string{"cancel", f.cancelledEpic.ID}, nil)
-
-	return f
+	if _, err := io.WriteString(w, content); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = orig; r.Close() })
 }
 
-func listJSONIDs(t *testing.T, a *ait.App, args []string) []string {
+// moveFixture builds two epics, a task under the first with a child of its
+// own, and returns them for the move tests.
+func moveFixture(t *testing.T, a *ait.App) (from, to, task, sub ait.Issue) {
 	t.Helper()
-	var payload struct {
-		Issues []ait.IssueRef `json:"issues"`
-	}
-	runJSONCommand(t, a, append([]string{"list"}, args...), &payload)
-
-	ids := make([]string, len(payload.Issues))
-	for i, iss := range payload.Issues {
-		ids[i] = iss.ID
-	}
-	return ids
+	runJSONCommand(t, a, []string{"create", "--title", "From", "--type", "epic"}, &from)
+	runJSONCommand(t, a, []string{"create", "--title", "To", "--type", "epic"}, &to)
+	runJSONCommand(t, a, []string{"create", "--title", "Task", "--parent", from.ID}, &task)
+	runJSONCommand(t, a, []string{"create", "--title", "Sub", "--parent", task.ID}, &sub)
+	return from, to, task, sub
 }
 
-func listTreeIDs(t *testing.T, a *ait.App, args []string) []string {
-	t.Helper()
-	out := captureStdout(t, func() {
-		if err := a.Run(context.Background(), append([]string{"list", "--tree"}, args...)); err != nil {
-			t.Fatalf("list --tree %v failed: %v", args, err)
-		}
-	})
-	if !utf8.ValidString(out) {
-		t.Fatalf("list --tree %v produced invalid UTF-8: %q", args, out)
-	}
-	return parseTreeIDs(t, out)
-}
-
-func listHumanIDs(t *testing.T, a *ait.App, args []string) []string {
-	t.Helper()
-	out := captureStdout(t, func() {
-		if err := a.Run(context.Background(), append([]string{"list", "--human"}, args...)); err != nil {
-			t.Fatalf("list --human %v failed: %v", args, err)
-		}
-	})
-	if !utf8.ValidString(out) {
-		t.Fatalf("list --human %v produced invalid UTF-8: %q", args, out)
-	}
-	return parseHumanIDs(t, out)
-}
-
-// parseTreeIDs returns the issue ids rendered by --tree. Roots print the full
-// id in the first column; children print the full id after the connector.
-func parseTreeIDs(t *testing.T, out string) []string {
-	t.Helper()
-	var ids []string
-	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		rest := line
-		if idx := strings.Index(line, "── "); idx >= 0 {
-			rest = line[idx+len("── "):]
-		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
-			t.Fatalf("could not parse tree line %q", line)
-		}
-		ids = append(ids, fields[0])
-	}
-	return ids
-}
-
-// parseHumanIDs returns the issue ids rendered by --human, re-attaching the
-// ".N" suffix shown for nested rows to the id of its display root.
-func parseHumanIDs(t *testing.T, out string) []string {
-	t.Helper()
-	var ids []string
-	root := ""
-	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			t.Fatalf("could not parse human line %q", line)
-		}
-		if strings.HasPrefix(line, " ") {
-			if root == "" {
-				t.Fatalf("human output has an indented row before any root: %q", line)
-			}
-			ids = append(ids, root+fields[0])
-			continue
-		}
-		root = fields[0]
-		ids = append(ids, root)
-	}
-	return ids
-}
-
-// treeRootIDs returns the ids that own a top-level block in --tree output.
-func treeRootIDs(out string) []string {
-	var ids []string
-	for _, line := range strings.Split(out, "\n") {
-		trimmed := strings.TrimLeft(line, " │")
-		if strings.TrimSpace(trimmed) == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "├") || strings.HasPrefix(trimmed, "└") {
-			continue
-		}
-		ids = append(ids, strings.Fields(trimmed)[0])
-	}
-	return ids
-}
-
-func assertDisplayParity(t *testing.T, label string, want, got []string) {
-	t.Helper()
-
-	wantSet := make(map[string]bool, len(want))
-	for _, id := range want {
-		wantSet[id] = true
-	}
-
-	seen := make(map[string]int, len(got))
-	for _, id := range got {
-		seen[id]++
-	}
-
-	for _, id := range want {
-		switch seen[id] {
-		case 1:
-		case 0:
-			t.Fatalf("%s: issue %s missing from display output (json=%v, display=%v)", label, id, want, got)
-		default:
-			t.Fatalf("%s: issue %s rendered %d times (json=%v, display=%v)", label, id, seen[id], want, got)
-		}
-	}
-	for id, n := range seen {
-		if !wantSet[id] {
-			t.Fatalf("%s: display output contains %s (x%d) that JSON list did not match (json=%v, display=%v)", label, id, n, want, got)
-		}
-	}
-	if len(got) != len(want) {
-		t.Fatalf("%s: expected %d rows, got %d (json=%v, display=%v)", label, len(want), len(got), want, got)
-	}
-}
-
-func TestListTreeAndHumanParityAcrossFilters(t *testing.T) {
+func TestUpdateParentMovesIssueAndSubtree(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		f := createDisplayFixture(t, a)
+		from, to, task, sub := moveFixture(t, a)
 
-		filters := [][]string{
-			{},
-			{"--status", "open"},
-			{"--status", "in_progress"},
-			{"--status", "closed"},
-			{"--type", "task", "--status", "open"},
-			{"--type", "task"},
-			{"--type", "epic", "--all"},
-			{"--priority", "P1"},
-			{"--parent", f.epic.ID},
-			{"--parent", f.closedTask.ID},
-			{"--all"},
-			{"--all", "--type", "task"},
-			{"--sort", "newest"},
-			{"--all", "--sort", "newest"},
+		var moved ait.IssueRef
+		runJSONCommand(t, a, []string{"update", task.ID, "--parent", to.ID}, &moved)
+		if moved.ID != to.ID+".1" {
+			t.Fatalf("expected moved task to be %s.1, got %s", to.ID, moved.ID)
 		}
 
-		for _, filter := range filters {
-			label := "list " + strings.Join(filter, " ")
-			want := listJSONIDs(t, a, filter)
-			if len(want) == 0 {
-				t.Fatalf("%s: fixture should match at least one issue", label)
-			}
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", moved.ID}, &shown)
+		if shown.Issue.ParentID == nil || *shown.Issue.ParentID != to.ID {
+			t.Fatalf("expected parent %s, got %v", to.ID, shown.Issue.ParentID)
+		}
+		if len(shown.Children) != 1 || shown.Children[0].ID != to.ID+".1.1" || shown.Children[0].Title != sub.Title {
+			t.Fatalf("expected Sub to move along as %s.1.1, got %+v", to.ID, shown.Children)
+		}
 
-			assertDisplayParity(t, label+" --tree", want, listTreeIDs(t, a, filter))
-			assertDisplayParity(t, label+" --human", want, listHumanIDs(t, a, filter))
+		runJSONCommand(t, a, []string{"show", from.ID}, &shown)
+		if len(shown.Children) != 0 {
+			t.Fatalf("expected %s to have no children after the move, got %+v", from.ID, shown.Children)
 		}
 	})
 }
 
-func TestListTreePromotesOrphansWithoutAddingAncestors(t *testing.T) {
+func TestUpdateParentEmptyMakesIssueStandalone(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		f := createDisplayFixture(t, a)
+		_, _, task, _ := moveFixture(t, a)
 
-		out := captureStdout(t, func() {
-			if err := a.Run(ctx, []string{"list", "--tree"}); err != nil {
-				t.Fatalf("list --tree failed: %v", err)
-			}
-		})
-
-		// The closed epic, the closed task and the cancelled epic are filtered
-		// out by default, so their active descendants must be promoted instead
-		// of dropped.
-		for _, id := range parseTreeIDs(t, out) {
-			switch id {
-			case f.epic.ID:
-				t.Fatalf("closed epic %s must not be rendered by default:\n%s", f.epic.ID, out)
-			case f.closedTask.ID:
-				t.Fatalf("closed task %s must not be rendered by default:\n%s", f.closedTask.ID, out)
-			case f.cancelledEpic.ID:
-				t.Fatalf("cancelled epic %s must not be rendered by default:\n%s", f.cancelledEpic.ID, out)
-			}
+		var moved ait.IssueRef
+		runJSONCommand(t, a, []string{"update", task.ID, "--parent", ""}, &moved)
+		if strings.Contains(moved.ID, ".") {
+			t.Fatalf("expected a root ID with no dots, got %s", moved.ID)
 		}
 
-		roots := treeRootIDs(out)
-		for _, id := range []string{f.initiative.ID, f.openTask.ID, f.openSub.ID, f.priorityOne.ID, f.cancelledTask.ID} {
-			found := false
-			for _, root := range roots {
-				if root == id {
-					found = true
-				}
-			}
-			if !found {
-				t.Fatalf("expected %s promoted to a display root, roots were %v:\n%s", id, roots, out)
-			}
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", moved.ID}, &shown)
+		if shown.Issue.ParentID != nil {
+			t.Fatalf("expected no parent, got %s", *shown.Issue.ParentID)
 		}
-		if len(roots) != 5 {
-			t.Fatalf("expected exactly 5 display roots, got %v:\n%s", roots, out)
-		}
-		if !strings.Contains(out, "├── "+f.subtask.ID+"  Handle retry") && !strings.Contains(out, "└── "+f.subtask.ID+"  Handle retry") {
-			t.Fatalf("expected %s nested under the promoted root:\n%s", f.subtask.ID, out)
+		if len(shown.Children) != 1 || shown.Children[0].ID != moved.ID+".1" {
+			t.Fatalf("expected Sub to follow as %s.1, got %+v", moved.ID, shown.Children)
 		}
 	})
 }
 
-func TestListHumanShowsChildrenWhoseParentIsFilteredOut(t *testing.T) {
+func TestShowOldIDAfterMoveReturnsIssueWithMovedFrom(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		f := createDisplayFixture(t, a)
+		_, to, task, sub := moveFixture(t, a)
+		runJSONCommand[ait.IssueRef](t, a, []string{"update", task.ID, "--parent", to.ID}, nil)
 
-		out := captureStdout(t, func() {
-			if err := a.Run(ctx, []string{"list", "--human", "--all", "--parent", f.epic.ID}); err != nil {
-				t.Fatalf("list --human failed: %v", err)
-			}
-		})
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", task.ID}, &shown)
+		if shown.Issue.ID != to.ID+".1" || shown.MovedFrom != task.ID {
+			t.Fatalf("expected %s.1 moved from %s, got id %s moved_from %q", to.ID, task.ID, shown.Issue.ID, shown.MovedFrom)
+		}
 
-		var lines []string
-		for _, line := range strings.Split(out, "\n") {
-			if strings.TrimSpace(line) != "" {
-				lines = append(lines, line)
-			}
+		runJSONCommand(t, a, []string{"show", sub.ID}, &shown)
+		if shown.Issue.ID != to.ID+".1.1" || shown.MovedFrom != sub.ID {
+			t.Fatalf("expected %s.1.1 moved from %s, got id %s moved_from %q", to.ID, sub.ID, shown.Issue.ID, shown.MovedFrom)
 		}
-		if len(lines) != 2 {
-			t.Fatalf("expected 2 rows for the epic's two matched children, got %d:\n%s", len(lines), out)
-		}
-		for i, want := range []ait.Issue{f.openTask, f.closedTask} {
-			if !strings.HasPrefix(lines[i], want.ID) {
-				t.Fatalf("expected %s to start row %d, got %q", want.ID, i, lines[i])
-			}
-			if !strings.Contains(lines[i], want.Title) {
-				t.Fatalf("expected %q on row %d, got %q", want.Title, i, lines[i])
-			}
-		}
-		for _, id := range parseHumanIDs(t, out) {
-			if id == f.epic.ID {
-				t.Fatalf("epic %s does not match --parent and must not be rendered:\n%s", f.epic.ID, out)
-			}
+
+		var current ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", to.ID + ".1"}, &current)
+		if current.MovedFrom != "" {
+			t.Fatalf("expected no moved_from when shown by its current ID, got %q", current.MovedFrom)
 		}
 	})
 }
 
-func TestListHumanPaginationParityWithOrphans(t *testing.T) {
+// A number freed by a move stays reserved for the alias, so an old
+// reference never lands on a newer, unrelated issue.
+func TestMovedAwayNumberIsNotReused(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		createDisplayFixture(t, a)
+		from, to, task, _ := moveFixture(t, a)
+		runJSONCommand[ait.IssueRef](t, a, []string{"update", task.ID, "--parent", to.ID}, nil)
 
-		pages := [][]string{
-			{"--all", "--limit", "1", "--offset", "1"},
-			{"--all", "--limit", "2", "--offset", "2"},
-			{"--all", "--limit", "3", "--offset", "4"},
-			{"--all", "--limit", "2", "--offset", "5"},
-			{"--limit", "1", "--offset", "0"},
-			{"--limit", "4", "--offset", "0"},
-			{"--limit", "3", "--offset", "2"},
-			{"--all", "--sort", "newest", "--limit", "2", "--offset", "3"},
-		}
-
-		for _, page := range pages {
-			label := "list " + strings.Join(page, " ")
-			want := listJSONIDs(t, a, page)
-			if len(want) == 0 {
-				t.Fatalf("%s: expected a non-empty page", label)
-			}
-			assertDisplayParity(t, label+" --human", want, listHumanIDs(t, a, page))
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Newcomer", "--parent", from.ID}, &created)
+		if created.ID != from.ID+".2" {
+			t.Fatalf("expected %s.2, got %s", from.ID, created.ID)
 		}
 	})
 }
 
-func TestListDisplayTruncatesLongUTF8TitlesWithoutCorruption(t *testing.T) {
+func TestMoveBackToRootRestoresOriginalID(t *testing.T) {
 	testApp(t, func(ctx context.Context, a *ait.App) {
-		runJSONCommand[map[string]string](t, a, []string{"init", "--prefix", "utf8"}, nil)
+		var epic, root ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Epic", "--type", "epic"}, &epic)
+		runJSONCommand(t, a, []string{"create", "--title", "Loose"}, &root)
 
-		// displayed is the exact 45-cluster rendering the formatter must emit.
-		cases := []struct{ title, displayed string }{
-			{
-				"Kế hoạch đồng bộ hoá dữ liệu người dùng sang hệ thống lưu trữ mới",
-				"Kế hoạch đồng bộ hoá dữ liệu người dùng sang…",
-			},
-			{strings.Repeat("e\u0301", 60), strings.Repeat("e\u0301", 44) + "…"},
-			{strings.Repeat("\U0001F680", 60), strings.Repeat("\U0001F680", 44) + "…"},
-			{strings.Repeat("\u2764\uFE0F", 60), strings.Repeat("\u2764\uFE0F", 44) + "…"},
-			{
-				strings.Repeat("\U0001F468\u200D\U0001F469\u200D\U0001F467", 60),
-				strings.Repeat("\U0001F468\u200D\U0001F469\u200D\U0001F467", 44) + "…",
-			},
+		var moved ait.IssueRef
+		runJSONCommand(t, a, []string{"update", root.ID, "--parent", epic.ID}, &moved)
+		runJSONCommand(t, a, []string{"update", moved.ID, "--parent", ""}, &moved)
+		if moved.ID != root.ID {
+			t.Fatalf("expected the original root ID %s back, got %s", root.ID, moved.ID)
 		}
 
-		created := make([]ait.Issue, 0, len(cases))
-		for _, tc := range cases {
-			var iss ait.Issue
-			runJSONCommand(t, a, []string{"create", "--title", tc.title}, &iss)
-			created = append(created, iss)
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", root.ID}, &shown)
+		if shown.MovedFrom != "" {
+			t.Fatalf("expected no moved_from for the live ID, got %q", shown.MovedFrom)
 		}
+	})
+}
 
-		for _, flag := range []string{"--human", "--tree"} {
-			out := captureStdout(t, func() {
-				if err := a.Run(ctx, []string{"list", flag}); err != nil {
-					t.Fatalf("list %s failed: %v", flag, err)
+func TestUpdateParentRejectsInvalidMoves(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		from, _, task, sub := moveFixture(t, a)
+		var initiative ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Init", "--type", "initiative"}, &initiative)
+
+		cases := map[string][]string{
+			"under itself":           {"update", task.ID, "--parent", task.ID},
+			"under its descendant":   {"update", task.ID, "--parent", sub.ID},
+			"epic under a task":      {"update", from.ID, "--parent", task.ID},
+			"task under initiative":  {"update", task.ID, "--parent", initiative.ID},
+			"initiative with parent": {"update", initiative.ID, "--parent", from.ID},
+			"missing parent":         {"update", task.ID, "--parent", "nope-9999"},
+		}
+		for name, args := range cases {
+			t.Run(name, func(t *testing.T) {
+				if err := runExpectError(t, a, args); err == nil {
+					t.Fatalf("expected %v to be refused", args)
 				}
 			})
-			if !utf8.ValidString(out) {
-				t.Fatalf("list %s produced invalid UTF-8: %q", flag, out)
-			}
-			if strings.Contains(out, "\uFFFD") {
-				t.Fatalf("list %s replaced multi-byte characters: %q", flag, out)
-			}
-			for i, tc := range cases {
-				if !strings.Contains(out, tc.displayed) {
-					t.Fatalf("list %s rendered title %d as something other than %q:\n%s", flag, i, tc.displayed, out)
-				}
-			}
 		}
 
-		// Stored titles must stay byte-identical.
-		for _, iss := range created {
-			var shown struct {
-				Issue ait.Issue `json:"issue"`
-			}
-			runJSONCommand(t, a, []string{"show", iss.ID}, &shown)
-			if shown.Issue.Title != iss.Title {
-				t.Fatalf("stored title changed for %s: %q != %q", iss.ID, shown.Issue.Title, iss.Title)
-			}
+		var shown ait.ShowResponse
+		runJSONCommand(t, a, []string{"show", task.ID}, &shown)
+		if shown.MovedFrom != "" || shown.Issue.ID != task.ID {
+			t.Fatalf("expected refused moves to leave %s alone, got %s", task.ID, shown.Issue.ID)
 		}
 	})
+}
+
+func TestDeletingMovedIssueRemovesItsOldIDs(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		_, to, task, _ := moveFixture(t, a)
+		var moved ait.IssueRef
+		runJSONCommand(t, a, []string{"update", task.ID, "--parent", to.ID}, &moved)
+		runJSONCommand[map[string]any](t, a, []string{"delete", moved.ID, "--force", "--cascade"}, nil)
+
+		if err := runExpectError(t, a, []string{"show", task.ID}); err == nil {
+			t.Fatal("expected the old ID to stop resolving once the issue is deleted")
+		}
+	})
+}
+
+// The deleted issue's alias went with it, so only the old parent's own
+// record can stop the old number being handed out again.
+func TestDeletingMovedIssueDoesNotFreeItsOldNumber(t *testing.T) {
+	testApp(t, func(ctx context.Context, a *ait.App) {
+		from, to, task, _ := moveFixture(t, a)
+		var moved ait.IssueRef
+		runJSONCommand(t, a, []string{"update", task.ID, "--parent", to.ID}, &moved)
+		runJSONCommand[map[string]any](t, a, []string{"delete", moved.ID, "--force", "--cascade"}, nil)
+
+		var created ait.IssueRef
+		runJSONCommand(t, a, []string{"create", "--title", "Newcomer", "--parent", from.ID}, &created)
+		if created.ID != from.ID+".2" {
+			t.Fatalf("expected %s.2, got %s", from.ID, created.ID)
+		}
+	})
+}
+
+func TestMovedIDsSurviveReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "move.db")
+
+	a, err := ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	_, to, task, _ := moveFixture(t, a)
+	var moved ait.IssueRef
+	runJSONCommand(t, a, []string{"update", task.ID, "--parent", to.ID}, &moved)
+	a.Close()
+
+	a, err = ait.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer a.Close()
+
+	var shown ait.ShowResponse
+	runJSONCommand(t, a, []string{"show", moved.ID}, &shown)
+	if shown.Issue.Title != "Task" || len(shown.Children) != 1 || shown.Children[0].ID != moved.ID+".1" {
+		t.Fatalf("expected %s (Task, child %s.1) after reopen, got %+v / %+v", moved.ID, moved.ID, shown.Issue, shown.Children)
+	}
+}
+
+// TestHelpFlagsDoNotTouchDatabase: `ait init --help` used to print usage and
+// also create .ait/ in the working directory (GitHub issue #4). Help must not
+// change anything on disk, and must work before init has ever been run.
+func TestHelpFlagsDoNotTouchDatabase(t *testing.T) {
+	cases := [][]string{
+		{"init", "--help"},
+		{"init", "-h"},
+		{"list", "--help"},
+		{"dep", "add", "--help"},
+		{"note", "list", "-h"},
+	}
+
+	for _, args := range cases {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+
+			output := captureStdout(t, func() {
+				if err := dispatch(context.Background(), args); err != nil {
+					t.Fatalf("dispatch(%v) failed: %v", args, err)
+				}
+			})
+
+			wantPrefix := "Usage: ait " + strings.Join(args[:len(args)-1], " ")
+			if !strings.HasPrefix(output, wantPrefix) {
+				t.Fatalf("dispatch(%v) printed %q, want it to start %q", args, output, wantPrefix)
+			}
+
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatalf("read temp dir: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("dispatch(%v) created %d entries in the working directory, want none", args, len(entries))
+			}
+		})
+	}
+}
+
+// TestDispatchInitStillCreatesDatabase guards the other side of the help
+// short-circuit: a plain init still creates the database.
+func TestDispatchInitStillCreatesDatabase(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	captureStdout(t, func() {
+		if err := dispatch(context.Background(), []string{"init", "--prefix", "demo"}); err != nil {
+			t.Fatalf("dispatch(init) failed: %v", err)
+		}
+	})
+
+	if _, err := os.Stat(filepath.Join(dir, ".ait", "ait.db")); err != nil {
+		t.Fatalf("expected .ait/ait.db after init: %v", err)
+	}
 }

@@ -13,10 +13,6 @@ type migration struct {
 	version     int
 	description string
 	apply       func(ctx context.Context, tx *sql.Tx) error
-	// applied reports that the step's effect is already present: older binaries
-	// recorded the version only after all steps had committed, so an interrupted
-	// upgrade can hold steps it does not mention. Unset when apply is repeatable.
-	applied func(ctx context.Context, tx *sql.Tx) (bool, error)
 }
 
 // migrations is the ordered list of all schema migrations. The baseline
@@ -80,7 +76,6 @@ var migrations = []migration{
 	{
 		version:     2,
 		description: "add issue claiming columns",
-		applied:     issuesTableContains("claimed_at"),
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			statements := []string{
 				`ALTER TABLE issues ADD COLUMN claimed_by TEXT NULL;`,
@@ -97,7 +92,6 @@ var migrations = []migration{
 	{
 		version:     3,
 		description: "add initiative issue type",
-		applied:     issuesTableContains("'initiative'"),
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			// SQLite cannot ALTER CHECK constraints, so we rebuild the
 			// issues table. To avoid FK-reference rewriting problems
@@ -178,9 +172,6 @@ var migrations = []migration{
 	{
 		version:     4,
 		description: "add flush history tables",
-		applied: func(ctx context.Context, tx *sql.Tx) (bool, error) {
-			return tableExists(ctx, tx, "flush_history"), nil
-		},
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			statements := []string{
 				`CREATE TABLE flush_history (
@@ -211,16 +202,11 @@ var migrations = []migration{
 	},
 	{
 		version:     5,
-		description: "remember the highest child suffix ever issued",
-		applied:     issuesTableContains("last_child_suffix"),
+		description: "record which session last showed an issue",
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			statements := []string{
-				`ALTER TABLE issues ADD COLUMN last_child_suffix INTEGER NOT NULL DEFAULT 0;`,
-				`UPDATE issues SET last_child_suffix = COALESCE((
-					SELECT MAX(CAST(substr(c.public_id, length(rtrim(c.public_id, '0123456789')) + 1) AS INTEGER))
-					FROM issues c
-					WHERE c.parent_id = issues.id
-				), 0);`,
+				`ALTER TABLE issues ADD COLUMN shown_by_session TEXT NULL;`,
+				`ALTER TABLE issues ADD COLUMN shown_at TEXT NULL;`,
 			}
 			for _, stmt := range statements {
 				if _, err := tx.ExecContext(ctx, stmt); err != nil {
@@ -232,32 +218,16 @@ var migrations = []migration{
 	},
 	{
 		version:     6,
-		description: "protect assigned issue IDs from older binaries",
+		description: "keep old public IDs of moved issues as aliases",
 		apply: func(ctx context.Context, tx *sql.Tx) error {
-			// Repeatable. Rebuilding the issues table drops its triggers, so a
-			// later step that does so must create them again.
-			const abort = ` BEGIN SELECT RAISE(ABORT, 'this database needs a newer ait: this version would change or reuse existing issue IDs, so the command was stopped. Run "ait self-update" or install the current release, then retry'); END;`
-			const suffix = `CAST(substr(NEW.public_id, length(rtrim(NEW.public_id, '0123456789')) + 1) AS INTEGER)`
 			statements := []string{
-				// An older binary may have added children since step 5.
-				`UPDATE issues SET last_child_suffix = MAX(last_child_suffix, COALESCE((
-					SELECT MAX(CAST(substr(c.public_id, length(rtrim(c.public_id, '0123456789')) + 1) AS INTEGER))
-					FROM issues c
-					WHERE c.parent_id = issues.id
-				), 0));`,
-				`CREATE TRIGGER IF NOT EXISTS issue_id_permanent BEFORE UPDATE OF public_id ON issues
-				 WHEN OLD.public_id != '' AND NEW.public_id IS NOT OLD.public_id` + abort,
-				`CREATE TRIGGER IF NOT EXISTS issue_id_not_reissued BEFORE UPDATE OF public_id ON issues
-				 WHEN COALESCE(OLD.public_id, '') = ''
-				  AND ` + suffix + ` <= (SELECT last_child_suffix FROM issues WHERE id = NEW.parent_id)` + abort,
-				`CREATE TRIGGER IF NOT EXISTS issue_id_counted AFTER UPDATE OF public_id ON issues
-				 WHEN NEW.public_id != '' AND NEW.parent_id IS NOT NULL
-				 BEGIN
-					UPDATE issues SET last_child_suffix = MAX(last_child_suffix, ` + suffix + `) WHERE id = NEW.parent_id;
-				 END;`,
-				`CREATE TRIGGER IF NOT EXISTS project_prefix_guarded BEFORE UPDATE OF prefix ON project_config
-				 WHEN NEW.prefix IS NOT OLD.prefix` + abort,
-				reserveLegacyUpgradeTable,
+				`CREATE TABLE issue_aliases (
+					public_id TEXT PRIMARY KEY,
+					issue_id INTEGER NOT NULL,
+					created_at TEXT NOT NULL,
+					FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
+				);`,
+				`CREATE INDEX idx_issue_aliases_issue_id ON issue_aliases(issue_id);`,
 			}
 			for _, stmt := range statements {
 				if _, err := tx.ExecContext(ctx, stmt); err != nil {
@@ -267,33 +237,23 @@ var migrations = []migration{
 			return nil
 		},
 	},
-}
-
-// reserveLegacyUpgradeTable occupies the name older binaries create first when
-// converting a legacy database. One that waited for the lock while a newer
-// binary converted it then fails instead of converting twice, which loses IDs.
-const reserveLegacyUpgradeTable = `CREATE VIEW IF NOT EXISTS issues_v2 AS SELECT 'reserved: already upgraded' AS note;`
-
-func latestSchemaVersion() int {
-	return migrations[len(migrations)-1].version
-}
-
-// issuesTableContains probes the stored CREATE TABLE text of issues, which
-// SQLite keeps current across ALTER TABLE.
-func issuesTableContains(fragment string) func(context.Context, *sql.Tx) (bool, error) {
-	return func(ctx context.Context, tx *sql.Tx) (bool, error) {
-		var found bool
-		err := tx.QueryRowContext(ctx,
-			`SELECT instr(sql, ?) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'issues'`, fragment,
-		).Scan(&found)
-		return found, err
-	}
+	{
+		version:     7,
+		description: "remember the highest child number each parent has handed out",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			// Starts at 0: nextChildPublicID still scans surviving children
+			// and aliases, which covers everything allocated before this.
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE issues ADD COLUMN last_child_number INTEGER NOT NULL DEFAULT 0;`); err != nil {
+				return fmt.Errorf("migration 7: %w", err)
+			}
+			return nil
+		},
+	},
 }
 
 // currentSchemaVersion returns the version recorded in schema_version,
-// or 0 if the table does not exist or has no row yet. A version this binary
-// does not know is an error, so no caller can go on to touch the database.
-func currentSchemaVersion(ctx context.Context, db querier) (int, error) {
+// or 0 if the table does not exist or has no row yet.
+func currentSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
 	if !tableExists(ctx, db, "schema_version") {
 		// If the issues table already exists, this is a pre-migration
 		// database that is already at the baseline schema (version 1).
@@ -310,17 +270,11 @@ func currentSchemaVersion(ctx context.Context, db querier) (int, error) {
 		}
 		return 0, err
 	}
-	if latest := latestSchemaVersion(); version > latest {
-		return 0, &CLIError{
-			Code: "schema_too_new",
-			Message: fmt.Sprintf("this database has schema version %d, but this ait only understands up to %d; nothing was changed. "+
-				"Run 'ait self-update' or install the current release, then retry", version, latest),
-			ExitCode: 1,
-		}
-	}
 	return version, nil
 }
 
+// setSchemaVersion records the schema version inside a migration's own
+// transaction, inserting the row on a fresh or pre-versioning database.
 func setSchemaVersion(ctx context.Context, tx *sql.Tx, version int) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO schema_version (id, version, updated_at)
@@ -331,8 +285,9 @@ func setSchemaVersion(ctx context.Context, tx *sql.Tx, version int) error {
 	return err
 }
 
-// runMigrations applies all pending migrations in order, each in its own
-// transaction together with the version it reaches.
+// runMigrations applies all pending migrations in order. Each migration
+// runs in its own transaction, which also records its version, so a failure
+// leaves the database at the last migration that succeeded.
 func runMigrations(ctx context.Context, db *sql.DB) error {
 	// Ensure the schema_version table exists before anything else.
 	if _, err := db.ExecContext(ctx,
@@ -354,42 +309,46 @@ func runMigrations(ctx context.Context, db *sql.DB) error {
 		if m.version <= current {
 			continue
 		}
-		if err := runMigration(ctx, db, m); err != nil {
+		if err := applyMigration(ctx, db, m); err != nil {
 			return fmt.Errorf("migration %d (%s): %w", m.version, m.description, err)
 		}
 	}
 	return nil
 }
 
-func runMigration(ctx context.Context, db *sql.DB, m migration) error {
+// applyMigration runs one migration and records its version in the same
+// transaction. Several processes can open an old database at once, so it
+// takes the write lock first and then rechecks the version: a process that
+// lost the race skips the migration rather than applying it twice.
+func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
 
-	// Another process may have taken this step while we waited for the lock.
-	current, err := currentSchemaVersion(ctx, tx)
-	if err != nil {
+	// A write (even one matching no rows) takes the lock before any read,
+	// so the version read below cannot be a stale snapshot.
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_version SET updated_at = updated_at WHERE id = 1`); err != nil {
 		return err
 	}
-	if current >= m.version {
+	var applied int
+	err = tx.QueryRowContext(ctx, `SELECT version FROM schema_version WHERE id = 1`).Scan(&applied)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if applied >= m.version {
 		return nil
 	}
 
-	done := false
-	if m.applied != nil {
-		if done, err = m.applied(ctx, tx); err != nil {
-			return err
-		}
-	}
-	if !done {
-		if err := m.apply(ctx, tx); err != nil {
-			return err
-		}
+	if err := m.apply(ctx, tx); err != nil {
+		return err
 	}
 	if err := setSchemaVersion(ctx, tx, m.version); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
 }

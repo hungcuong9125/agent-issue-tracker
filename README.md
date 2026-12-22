@@ -17,6 +17,26 @@ This project is working - but use at your own risk.  It's been used on real proj
 
 Schema changes are managed through a forward-only migration system, so existing databases are upgraded automatically on startup.
 
+## Installation
+
+Prebuilt binaries for Linux, macOS and Windows (amd64 and arm64) are attached to every [release](https://github.com/ohnotnow/agent-issue-tracker/releases), so you don't need Go installed. The `releases/latest` URL always points at the newest release, so you can fetch it without knowing the version number:
+
+```bash
+curl -fsSLO https://github.com/ohnotnow/agent-issue-tracker/releases/latest/download/ait-linux-amd64
+curl -fsSLO https://github.com/ohnotnow/agent-issue-tracker/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+chmod +x ait-linux-amd64
+sudo mv ait-linux-amd64 /usr/local/bin/ait
+```
+
+The files are named `ait-<os>-<arch>`: swap in `linux`, `darwin` or `windows`, and `amd64` or `arm64` (Windows files end in `.exe`). On macOS use `shasum -a 256 -c --ignore-missing SHA256SUMS` for the check.
+
+Once installed, `ait self-update` keeps it current (see [Self-update](#self-update)).
+
+If you do have Go, `go install github.com/ohnotnow/agent-issue-tracker/cmd/ait@latest` also works.
+
+`ait` comes with a set of skills and sub-agents.  You can install them (by default into `~/.claude/`) by running `ait install-skills`.  See [Skills and agents](#claude-code-skills-and-agents) for more details.
+
 ## Current Goals
 
 The tool is optimized for agent workflow first:
@@ -60,13 +80,14 @@ It's not designed to handle cross-team shared issues, work, projects.  The inter
 - `config`
 - `create`
 - `show`
-- `list` (`--type`, `--status`, `--priority`, `--parent`, `--all`, `--long`, `--human`, `--tree`, `--limit`, `--offset`, `--sort`)
+- `list` (`--type`, `--status`, `--priority`, `--parent`, `--all`, `--long`, `--human`, `--tree`)
 - `status`
-- `search` (`--limit`, `--offset`, `--sort`)
-- `update` (`--title`, `--description`, `--status`, `--priority`)
+- `search`
+- `update` (`--title`, `--description`, `--status`, `--priority`, `--parent`)
 - `close` (`--cascade`, `--note`, `--reason` — alias for `--note`)
 - `reopen`
 - `cancel`
+- `delete` (`--force`, `--cascade`)
 - `claim`
 - `unclaim`
 - `ready` (`--type`, `--long`)
@@ -81,6 +102,7 @@ It's not designed to handle cross-team shared issues, work, projects.  The inter
 - `note list`
 - `version`
 - `self-update` (`--check`, `--yes`)
+- `install-skills` (`--dry-run`, `--force`, `--dir`)
 - `export` (`--output`)
 - `completion` (`bash`, `zsh`)
 
@@ -124,44 +146,8 @@ ait list --status <Tab> # status values
 The `search` command matches against issue titles and descriptions, case-insensitively:
 
 ```bash
-ait search "auth"                        # matches "Auth Flow", "AUTH_TOKEN", etc.
-ait search "auth" --limit 10             # first 10 matches
-ait search "auth" --limit 10 --offset 10 # second page of 10 matches
+ait search "auth"      # matches "Auth Flow", "AUTH_TOKEN", etc.
 ```
-
-Responses with pagination include `total_count` and `has_more` metadata in the JSON output.
-
-## Pagination and Sorting
-
-Both `list` and `search` support offset-based pagination to navigate large result sets:
-
-- `--limit <n>` — maximum number of issues to return
-- `--offset <n>` — number of issues to skip (zero-indexed, requires `--limit`)
-
-When pagination is active, the JSON response includes:
-- `total_count` — total matching issues before applying `--limit`/`--offset`
-- `has_more` — boolean (`true`/`false`) indicating if more matching issues exist
-
-```bash
-ait list --limit 10                      # first page of 10 issues
-ait list --limit 10 --offset 10          # second page
-ait list --status open --limit 20        # paginated filtered list
-```
-
-### Sorting
-
-`list` and `search` order results by creation time via `--sort <order>`:
-
-- `oldest` — oldest first (default)
-- `newest` — newest first
-
-```bash
-ait list --sort newest                   # newest issues first
-ait list --sort newest --limit 10        # 10 newest issues
-ait list --human --sort newest           # tabular human view, newest first
-```
-
-`--tree` renders the whole hierarchy, so it rejects `--limit`/`--offset` with a usage error.
 
 ## Output Modes
 
@@ -213,7 +199,29 @@ ait create --title "Auth overhaul" --description @design-doc.md
 ait update <id> --description @updated-spec.txt
 ```
 
-If the value starts with `@`, the remainder is treated as a file path and the contents are used as the description. Without the `@` prefix, the value is used as a literal string as before.
+If the value starts with `@`, the remainder is treated as a file path and the contents are used as the description. A bare `-` reads the description from stdin, so a heredoc works (matching `ant --body -`):
+
+```bash
+ait update <id> --description - <<'EOF'
+Rewritten body, apostrophes and `backticks` fine.
+EOF
+```
+
+Without either, the value is used as a literal string as before.
+
+## Guards Against Blind Writes
+
+Both guards exist because an agent once wiped an issue body by piping an empty heredoc into an update, and another sent a diff where the whole text was expected.
+
+- `update --description ""` (or `@file` on an empty file) is refused rather than blanking the body.
+- A new description less than half the length of the existing one is refused with a `shrink` error, unless you pass `--force`. Growing a description is never questioned. Bodies under 200 characters are exempt.
+- When `CLAUDE_CODE_SESSION_ID` is set (Claude Code sets it for every command an agent runs), `show` records the session and time against the issue. `update --title/--description/--human` and `close`/`cancel --note` then refuse with an `unread` error unless that session ran `show` on the issue within the last hour. The error says which it was: never shown, shown by another session, or shown too long ago. A plain terminal has no session id, so humans are never checked. The override is deliberately long:
+
+```bash
+ait update <id> --description @rewrite.md --dangerously-skip-read-check
+```
+
+The hour is a constant (`ShownWindow` in `internal/ait/guards.go`), chosen so that a session whose context has been compacted since it last looked cannot keep editing on a stale memory of the issue.
 
 ## Close with a Note
 
@@ -338,7 +346,7 @@ Examples:
 
 If no prefix has been set yet, the tool will infer one automatically the first time you use it by normalizing the current project directory basename.
 
-The prefix is stored in local project configuration inside the SQLite database. Running `init --prefix ...` later will update the stored prefix and re-key existing public issue IDs to match: only the prefix part changes, each issue keeps its own suffix (`old-abc.3` becomes `new-abc.3`).
+The prefix is stored in local project configuration inside the SQLite database. Running `init --prefix ...` later will update the stored prefix and re-key existing public issue IDs to match.
 
 Public issue IDs are hierarchical:
 
@@ -348,7 +356,7 @@ Public issue IDs are hierarchical:
 
 This makes parent-child structure visible directly in the identifier while keeping the root segment compact and readable.
 
-An ID keeps meaning the same issue for as long as that issue exists. Deleting a child leaves its siblings' IDs alone, so numbering can have gaps, and the number of a deleted child is not given to a later one. The only thing that changes existing IDs is `init --prefix`.
+A child keeps its number for life: deleting a sibling leaves a gap rather than renumbering the others. Moving an issue with `ait update <id> --parent <new-parent>` (or `--parent ""` to make it a root) gives it and its children new IDs that match their new place. The old IDs are kept as aliases, so references in notes and commit messages still work: `ait show <old-id>` returns the issue with a `moved_from` field set to the ID you asked for. A freed number is never handed to a new issue.
 
 ## Custom Database Path
 
@@ -363,20 +371,13 @@ This is useful for git worktrees (pointing back to the main repo's database), ke
 
 ## Schema Versioning
 
-The database schema is managed through a forward-only migration system. Each migration is numbered and runs in its own transaction, which also records the new version, so an interrupted upgrade resumes on the next run. On startup, the tool checks the current schema version and applies any pending migrations automatically.
+The database schema is managed through a forward-only migration system. Each migration is numbered and runs in its own transaction, recording its version as it commits, so an interrupted upgrade carries on from the last step that finished. On startup, the tool checks the current schema version and applies any pending migrations automatically.
 
 This means you can update the `ait` binary and your existing database will be upgraded transparently — no manual steps required. The current schema version is visible via `ait config`.
 
-Upgrade every copy of `ait` that uses the same database. The database itself protects issue IDs from older binaries (v1.15.0 and before), which renumbered children:
-
-- An older binary keeps working as long as its command would not change or reuse an ID. Otherwise, typically as soon as a child has been deleted, it stops with `this database needs a newer ait: this version would change or reuse existing issue IDs, so the command was stopped`. Nothing is changed. Once this happens at startup, every command of that binary stops the same way.
-- From this version on, a binary that meets a database newer than it understands refuses every command with the error code `schema_too_new` (exit code 1) and leaves the database untouched.
-
-In both cases, run `ait self-update` or install the current release, then retry.
-
 ## Local Storage
 
-The tool uses SQLite and creates a local database at `.ait/ait.db` in the current git repository root (or the current directory if no git root is found). The first time it creates that directory inside a git repository, it adds `.ait/` to the project's `.gitignore` so the database isn't committed. It only does this for the default location, and it never touches an entry you've already added or removed yourself.
+The tool uses SQLite and creates a local database at `.ait/ait.db` in the current git repository root (or the current directory if no git root is found). Each time you run `ait init` inside a git repository, it makes sure `.ait/` is in the project's `.gitignore` so the database isn't committed, adding the entry back if it has gone missing. It only does this for the default location, and leaves an existing entry (`.ait`, `.ait/`, `/.ait` or `/.ait/`) as you wrote it.
 
 That database stores:
 
@@ -385,27 +386,77 @@ That database stores:
 
 This keeps issue state close to the codebase it belongs to and makes it easy to inspect or back up.
 
-## Agent Skills and Documentation Protocols
+## Claude Code Skills and Agents
 
-The repository includes pre-written skills, agents, and planning guides under `docs/` and `claude/`:
+`ait` carries the Claude Code skills, agents and command that go with it, built into the binary, so a binary and its skills always come from the same release:
 
-### Planning guides (`docs/`)
+- **`skills/ait`**: core command reference, workflow patterns, and how to turn a plan into issues (`SKILL.md`), plus a guide to delegating work to sub-agents via Markdown export (`DELEGATION.md`)
+- **`skills/ait-recap`**: a friendly recap of recent ait activity, for one project or a folder of them
+- **`skills/ait-expand-issue`**: turns a terse "note to self" issue into a plan document ready for `plan-to-ait`, listing the assumptions it made
+- **`skills/ait-feature-workflow`**: a session workflow for feature work: orient with `ait ready`, plan in plan mode, create issues with `plan-to-ait`, then implement against each issue's acceptance criteria
+- **`agents/plan-to-ait`**: converts plan-mode plans into structured ait initiatives, epics and issues
+- **`agents/ait-audit`**: reports open issues that look finished but were never closed
+- **`agents/ait-amnesia-check`**: reads new issues with no conversation context and shows what it would build from each, so you can see what a spec failed to say
+- **`commands/hello-ait`**: example session-start command that reads the README and checks for outstanding work. It's a starting point; edit it to suit your own style.
 
-- **[`docs/issue-policy.md`](docs/issue-policy.md)** — guidelines on issue lifecycles, statuses, and updates
-- **[`docs/FEATURE_INTAKE.md`](docs/FEATURE_INTAKE.md)** — intake process for planning and structuring new features into initiatives, epics, and tasks
+The sources live in this repo's `claude/` directory. To install or update them:
 
-### Skills and Agents
+```bash
+ait install-skills            # copy them into ~/.claude
+ait install-skills --dry-run  # only say what would change
+ait install-skills --force    # replace changed files without asking
+ait install-skills --dir ~/work/.claude
+```
 
-- **[`docs/ait-skills/ait/SKILL.md`](docs/ait-skills/ait/SKILL.md)** / **`claude/skills/ait/SKILL.md`** — core command reference, workflow patterns, and best practices
-- **[`docs/ait-skills/ait/DELEGATION.md`](docs/ait-skills/ait/DELEGATION.md)** / **`claude/skills/ait/DELEGATION.md`** — guide for delegating work to sub-agents via Markdown export
-- **[`docs/ait-skills/ait-fleet/SKILL.md`](docs/ait-skills/ait-fleet/SKILL.md)** — multi-repo orchestration for projects spanning multiple git repositories
-- **[`docs/ait-skills/ait-recap/SKILL.md`](docs/ait-skills/ait-recap/SKILL.md)** — structured session recap and handoff skill
-- **`claude/agents/plan-to-ait.md`** — agent that converts plan-mode plans into structured ait epics and issues
-- **`claude/commands/hello-ait.md`** — example session-start command that reads the README and checks for outstanding work.
+A missing file is added and an identical one left alone. If you've edited your installed copy, `install-skills` asks before replacing it (`[y/N/d]`, where `d` shows the diff). Run without a terminal, as an agent would, it never asks: changed files are left as they are and listed.
 
-To install, copy the skill and agent directories into your agents configuration directory (eg, `~/.claude/skills/`, `~/.claude/agents/`, or corresponding agent customization paths).
+To keep them current: `ait version` says whether the installed copies match this binary's, and after an update `ait self-update` reminds you to run `ait install-skills --dry-run` to see whether the skills changed too.
 
-You might also want to allow the agent to run `ait` and use the `ait` skill without needing permission. For Claude Code for example, in `~/.claude/settings.json`:
+`install-skills` never deletes anything. A skill that ait no longer ships stays installed until you remove it yourself; for example, `ait-crafting` was retired in favour of the ait skill's "Turning a Plan into Issues" section plus the general `spec-crafting` skill, so delete `~/.claude/skills/ait-crafting/` if you have it. Likewise `expand-issue` and `feature-workflow`, which used to come from the agentic-stuff repo, are now `ait-expand-issue` and `ait-feature-workflow` here; remove the old copies from `~/.claude/skills/`.
+
+`plan-to-ait` works best alongside `spec-crafting`, which ait doesn't ship. That skill, and other related skills and agents that don't need ait, are in the [agentic-stuff](https://github.com/ohnotnow/agentic-stuff) repo.
+
+### OpenCode and Codex
+
+The skills use the shared `SKILL.md` format, so they work in other agents too. `--dir` is the root the whole `claude/` tree is copied under (`skills/`, `agents/`, `commands/`), so point it at the other tool's config folder.
+
+**OpenCode** already reads skills from `~/.claude/skills`, but looks for agents in its own folder:
+
+```bash
+ait install-skills --dir ~/.config/opencode
+```
+
+That puts the agents in `~/.config/opencode/agents/`. It also puts a second copy of the skills in `~/.config/opencode/skills/`, which OpenCode handles fine. The agents' frontmatter is written for Claude Code (`model: opus`, `tools: Bash, Read, ...`, `skills: [ait]`), so you may want to adjust it to OpenCode's own conventions.
+
+**Codex** reads skills from `~/.codex/skills`:
+
+```bash
+ait install-skills --dir ~/.codex
+```
+
+The skills work as they are. Codex agents are TOML files (`~/.codex/agents/<name>.toml`), not Markdown, so the agents land in `~/.codex/agents/` as `.md` files that Codex won't pick up until you convert them by hand:
+
+- `name` and `description` come straight from the frontmatter
+- the Markdown body (everything after the closing `---`) becomes `developer_instructions`, in a `"""` string
+- drop `model`, `tools` and `skills`; Codex has no way to preload a skill, so add a line at the top of the instructions telling the agent to use the `ait` skill
+- `plan-to-ait` has a section about Claude Code's permission prompts ("one Bash call per response"), which you can delete
+
+For example, `ait-audit` becomes:
+
+```toml
+name = "ait-audit"
+description = "Audits open ait issues against the codebase. Reports which issues appear complete but aren't closed. Does NOT close issues - reports findings for human review."
+developer_instructions = """
+Use the ait skill for the ait command reference.
+
+# Ait Audit Agent
+...
+"""
+```
+
+Two things to know with either tool. `ait version` only checks `~/.claude`, so it will report the skills as not installed if you only installed them somewhere else. And `commands/hello-ait.md` is a Claude Code slash command; it gets copied, but the other tools may not do anything with it.
+
+You might also want to allow the agent to run `ait` and use the `ait` skill without needing permission.  For claude code for example, in `~/.claude/settings.json` :
 
 ```json
 {
@@ -431,7 +482,9 @@ ait self-update --check  # report whether an update is available; exit only
 Exit codes for `--check` mirror the `composer outdated` style — `0` if you are
 already on the latest, `1` if a newer release is available, `2` if the lookup
 failed (e.g. offline). The command verifies the downloaded binary against the
-release's `SHA256SUMS` before swapping it into place atomically.
+release's `SHA256SUMS` before swapping it into place atomically. It then
+checks whether the new release's skills differ from your installed ones (see
+[Claude Code Skills and Agents](#claude-code-skills-and-agents)).
 
 If `ait` was installed via Homebrew or `go install`, self-update declines and
 points you at the right tool. Dev builds (`Version == "dev"`) are also a no-op

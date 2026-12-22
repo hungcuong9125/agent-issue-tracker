@@ -143,12 +143,11 @@ Use --long to get the full Issue record back, including description.
 
 Flags:
   --title <text>         Issue title (required unless --human)
-  --description <text>   Issue description (use @file to read from a file)
+  --description <text>   Issue description (@file reads a file, - reads stdin)
   --type <task|epic|initiative>  Issue type (default: task)
   --parent <id>          Parent issue ID (tasks and epics)
   --priority <P0-P4>     Priority level (default: P2)
-  --human                Open $EDITOR for title and description; every line you
-                         write is kept, including ones starting with #
+  --human                Open $EDITOR for title and description (like git commit)
   --long                 Return the full Issue record instead of a slim ref
 
 Examples:
@@ -203,22 +202,14 @@ Flags:
   --type <type>        Filter by type (task, epic, initiative)
   --priority <P0-P4>   Filter by priority
   --parent <id>        Filter by parent issue
-  --sort <order>       Creation-time order: oldest (default) or newest
-  --limit <N>          Return at most N issues (must be > 0). When set, the
-                       JSON response also includes total_count (all rows
-                       matching the filters) and has_more
-  --offset <N>         Skip the first N issues (requires --limit)
 
 Examples:
   ait list
   ait list --status open --type task
   ait list --all --long
   ait list --tree
-  ait list --tree --sort newest
-  ait list --limit 20 --offset 40
-  ait list --sort newest --limit 20 --offset 0
 `,
-			Flags:   []string{"--all", "--long", "--human", "--tree", "--status", "--type", "--priority", "--parent", "--sort", "--limit", "--offset"},
+			Flags:   []string{"--all", "--long", "--human", "--tree", "--status", "--type", "--priority", "--parent"},
 			NeedsDB: true,
 			Run: func(a *App, ctx context.Context, args []string) error {
 				return a.runList(ctx, args)
@@ -232,19 +223,10 @@ Examples:
 
 Search issues by title or description (case-insensitive).
 
-Flags:
-  --limit <N>    Return at most N results (must be > 0). When set, the JSON
-                 response also includes total_count and has_more
-  --offset <N>   Skip the first N results (requires --limit)
-  --sort <order> Creation-time order: oldest (default) or newest
-
 Examples:
   ait search "auth"
   ait search "database migration"
-  ait search "auth" --limit 20 --offset 20
-  ait search "auth" --sort newest --limit 20 --offset 0
 `,
-			Flags:   []string{"--limit", "--offset", "--sort"},
 			NeedsDB: true,
 			Run: func(a *App, ctx context.Context, args []string) error {
 				return a.runSearch(ctx, args)
@@ -300,24 +282,46 @@ By default, returns a slim ref. Use --long to get the full Issue record back.
 
 Flags:
   --title <text>         New title
-  --description <text>   New description (use @file to read from a file;
-                         "" clears it)
+  --description <text>   New description (@file reads a file, - reads stdin)
   --status <status>      New status (open, in_progress, closed, cancelled)
   --priority <P0-P4>     New priority
+  --parent <id>          Move the issue (and its children) under a new parent;
+                         --parent "" makes it a standalone root issue
   --claim <agent-name>   Claim the issue for an agent as part of the update
                          (fails if already claimed, like the claim command)
   --human                Open $EDITOR pre-filled with the current title and
                          description (mutually exclusive with --title/--description)
+  --force                Allow a new description less than half the length of
+                         the existing one (otherwise refused as a likely mistake)
   --long                 Return the full Issue record instead of a slim ref
+  --dangerously-skip-read-check
+                         Rewrite an issue this session has not run 'show' on
+                         (see "Guards" below)
+
+Moving:
+  A moved issue and its children get new IDs to match their new place, and
+  the response shows the new ID. The old IDs still work in every command:
+  'ait show <old-id>' returns the issue with "moved_from" set to the ID you
+  asked for. Moving under itself or one of its own children is refused, as
+  is any parent the type rules forbid (e.g. an epic under a task).
+
+Guards:
+  An empty --description is refused. A new description shorter than half the
+  existing one is refused unless --force is given. When CLAUDE_CODE_SESSION_ID
+  is set (i.e. the caller is a coding agent), --title, --description and
+  --human are refused unless this session ran 'ait show <id>' within the last
+  hour. Runs with no session id are never checked.
 
 Examples:
   ait update PROJ-1 --title "Renamed issue"
   ait update PROJ-1 --status in_progress --priority P0
   ait update PROJ-1 --status in_progress --claim builder-agent
+  ait update PROJ-1.3 --parent PROJ-2
+  ait update PROJ-1.3 --parent ""
   ait update PROJ-1 --human
   ait edit PROJ-1 --human --priority P1
 `,
-			Flags:   []string{"--title", "--description", "--status", "--priority", "--claim", "--parent", "--human", "--long"},
+			Flags:   []string{"--title", "--description", "--status", "--priority", "--claim", "--parent", "--human", "--force", "--long", SkipReadCheckFlag},
 			NeedsDB: true,
 			Run: func(a *App, ctx context.Context, args []string) error {
 				return a.runUpdate(ctx, args)
@@ -340,13 +344,17 @@ Flags:
   --note <text>   Add a closing note before closing the issue
   --reason <text> Alias for --note (kept for backwards compatibility)
   --long          Return the full Issue record(s) instead of a slim ref
+  --dangerously-skip-read-check
+                  With --note: close an issue this session has not run 'show'
+                  on within the last hour (only checked when
+                  CLAUDE_CODE_SESSION_ID is set)
 
 Examples:
   ait close PROJ-1
   ait close PROJ-1 --cascade
   ait close PROJ-1 --note "Superseded by new approach"
 `,
-			Flags:   []string{"--cascade", "--note", "--reason", "--long"},
+			Flags:   []string{"--cascade", "--note", "--reason", "--long", SkipReadCheckFlag},
 			NeedsDB: true,
 			Run: func(a *App, ctx context.Context, args []string) error {
 				return a.runClose(ctx, args)
@@ -388,12 +396,16 @@ Flags:
   --note <text>   Add a note before cancelling the issue
   --reason <text> Alias for --note
   --long          Return the full Issue record instead of a slim ref
+  --dangerously-skip-read-check
+                  With --note: cancel an issue this session has not run 'show'
+                  on within the last hour (only checked when
+                  CLAUDE_CODE_SESSION_ID is set)
 
 Examples:
   ait cancel PROJ-1
   ait cancel PROJ-1 --note "Superseded by new approach"
 `,
-			Flags:   []string{"--note", "--reason", "--long"},
+			Flags:   []string{"--note", "--reason", "--long", SkipReadCheckFlag},
 			NeedsDB: true,
 			Run: func(a *App, ctx context.Context, args []string) error {
 				return a.runCancel(ctx, args)
@@ -650,6 +662,38 @@ Examples:
 			NeedsDB: false,
 			Run: func(_ *App, _ context.Context, args []string) error {
 				return RunSelfUpdate(args)
+			},
+		},
+		{
+			Name:    "install-skills",
+			Summary: "Install the Claude Code skills built into ait",
+			Help: `Usage: ait install-skills [--dry-run] [--force] [--dir <path>]
+
+Copy the Claude Code skills, agents and commands built into this ait into
+your Claude Code config directory (default ~/.claude).
+
+A missing file is added and an identical one left alone. A file that differs
+is replaced only if you say so at the [y/N/d] prompt (d shows the diff and
+asks again). With no terminal on stdin, as when an agent runs it, changed
+files are left as they are and listed, never prompted for.
+
+install-skills never deletes anything: a skill that ait no longer ships stays
+installed until you remove it.
+
+Flags:
+  --dry-run      Only say what would change
+  --force        Replace changed files without asking
+  --dir <path>   Claude Code config directory (default ~/.claude)
+
+Examples:
+  ait install-skills
+  ait install-skills --dry-run
+  ait install-skills --dir ~/work/.claude
+`,
+			Flags:   []string{"--dry-run", "--force", "--dir"},
+			NeedsDB: false,
+			Run: func(_ *App, _ context.Context, args []string) error {
+				return RunInstallSkills(args)
 			},
 		},
 		{

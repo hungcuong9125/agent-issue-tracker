@@ -94,13 +94,19 @@ func generateHelpText() string {
 	var b strings.Builder
 	b.WriteString("Usage: ait [--db <path>] <command> [options]\n\nCommands:\n")
 
+	// Size the name column to the longest name, so a long one such as
+	// install-skills doesn't push its row out of line.
+	nameWidth := 0
+	for _, cmd := range commands {
+		nameWidth = max(nameWidth, len(cmd.Name))
+	}
 	for _, cmd := range commands {
 		usage := usageSummary(cmd)
 		summary := cmd.Summary
 		if len(cmd.Aliases) > 0 {
 			summary += " (alias: " + strings.Join(cmd.Aliases, ", ") + ")"
 		}
-		fmt.Fprintf(&b, "  %-11s %-35s %s\n", cmd.Name, usage, summary)
+		fmt.Fprintf(&b, "  %-*s %-35s %s\n", nameWidth, cmd.Name, usage, summary)
 	}
 
 	b.WriteString(`
@@ -128,4 +134,27 @@ func PrintCommandHelp(cmd string) {
 		return
 	}
 	PrintHelp()
+}
+
+func isHelpFlag(arg string) bool {
+	return arg == "--help" || arg == "-h"
+}
+
+// HelpRequest reports whether args (everything after the command name) is a
+// plain request for help, and returns the help topic to print: the command
+// itself (`ait init --help`) or one of its subcommands (`ait dep add -h`).
+func HelpRequest(cmd *Command, args []string) (string, bool) {
+	if len(args) == 0 {
+		return "", false
+	}
+	if isHelpFlag(args[0]) {
+		return cmd.Name, true
+	}
+	if len(args) > 1 && isHelpFlag(args[1]) {
+		topic := cmd.Name + " " + args[0]
+		if _, ok := subcommandHelp[topic]; ok {
+			return topic, true
+		}
+	}
+	return "", false
 }
