@@ -1,0 +1,58 @@
+# Issue Policy
+
+`ait` owns the task graph; packets store the issue id, never a second graph.
+Use one issue per dispatched task: the Lead owns dispatch claims, and a Peer
+updates and closes only its own issue. This file says **when** to
+create an `initiative`, an `epic`, or a `task` — the decision that otherwise
+gets made subjectively, differently in every project. Command syntax, seat
+permissions, and output contract stay in the `ait` skill and are not repeated
+here.
+
+## The one rule that gets misread
+
+The tree is a **lifecycle** structure, not a **taxonomy**. Every node carries a
+status, a priority, a claim, and blocker edges — so a node must be something
+that starts and finishes.
+
+Two things people keep trying to turn into tree levels, and must not:
+
+- **Domains** — backend, frontend, database, api. A domain never starts and
+  never closes. It belongs in the title as a prefix (`[web] ...`), found with
+  `ait search`, and it composes (`[web][db]`) where a single-parent tree
+  cannot.
+- **Phases** — design, implement, review, verify. These are the life of one
+  task, recorded with `ait note add`, not children of it. A review round
+  becomes its own task only when a different seat owns it under a different
+  write scope.
+
+## Create a container only when a child needs it
+
+Never create a parent ahead of its children. Structure grows upward out of
+real work, not downward from a picture of how the work ought to look.
+
+- **task** — the default, and the unit of dispatch: one owner, one write
+  scope, one handback. Most work is a plain task and needs no parent at all; a
+  top-level task is normal, not a loose end.
+- **epic** — created at the moment a *second* task has to be coordinated with
+  the first: they share one exit condition and a dependency order. An epic
+  with one child is a task with extra ceremony.
+- **initiative** — created at the moment a *second* epic shares a "why" that
+  someone must re-read to decide correctly inside either one. Rare. Several
+  may be open at once; "one initiative per project" is not a rule.
+
+Both container types exist in order to be closed. If you cannot state the
+condition that closes it, it is not an issue.
+
+## Sizing a task
+
+Split into two tasks when there are two independent decisions, or two disjoint
+write scopes. Do not split by file, by phase, or to give each seat something to
+hold — that is staffing, and the tree does not model staffing. Subtasks go
+one level deep at most.
+
+## Structure is awkward to undo
+
+`ait update <id> --parent <new-parent>` moves a misfiled issue, but the issue and
+all its children get new ids. The old ids still resolve, yet every note and
+commit that quotes one now needs a lookup. A missing container costs a single
+`create` later — when unsure, do not create the container.

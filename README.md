@@ -6,6 +6,8 @@ It is intended to help an agent turn a plan into structured work, track dependen
 
 Repository: `https://github.com/ohnotnow/agent-issue-tracker`
 
+> **You are reading a fork.** [FORK.md](FORK.md) lists what it adds to upstream v1.20.4, how to install it, and what happens to databases made by its earlier builds. The download links below and `ait self-update` fetch upstream's build.
+
 Sibling projects:
 - [web-ait](https://github.com/ohnotnow/web-ait) — web UI for monitoring agent progress
 - [ant](https://github.com/ohnotnow/agent-note-tracker) — agent-first note/ADR/"why" tracker to compliment ait's "what"
@@ -80,9 +82,9 @@ It's not designed to handle cross-team shared issues, work, projects.  The inter
 - `config`
 - `create`
 - `show`
-- `list` (`--type`, `--status`, `--priority`, `--parent`, `--all`, `--long`, `--human`, `--tree`)
+- `list` (`--type`, `--status`, `--priority`, `--parent`, `--all`, `--long`, `--human`, `--tree`, `--sort`, `--limit`, `--offset`)
 - `status`
-- `search`
+- `search` (`--sort`, `--limit`, `--offset`)
 - `update` (`--title`, `--description`, `--status`, `--priority`, `--parent`)
 - `close` (`--cascade`, `--note`, `--reason` — alias for `--note`)
 - `reopen`
@@ -178,6 +180,18 @@ ait ready --long          # full record, all types
 ait create --title X      # slim ref back
 ait create --title X --long  # full Issue back
 ```
+
+### Pagination and Sorting
+
+`list` and `search` return issues oldest first. `--sort newest` reverses that. `--limit` and `--offset` return one page, and the JSON response then also has `total_count` (all matching issues) and `has_more`:
+
+```bash
+ait list --sort newest --limit 10          # the 10 newest issues
+ait list --status open --limit 20 --offset 20
+ait search "auth" --limit 10
+```
+
+`--offset` needs `--limit`. `--tree` draws the whole hierarchy, so it refuses both.
 
 ## Issue Claiming
 
@@ -367,7 +381,7 @@ ait --db /path/to/other.db list
 ait --db /path/to/other.db create --title "Task in another DB"
 ```
 
-This is useful for git worktrees (pointing back to the main repo's database), keeping separate databases for different subsystems, or using `:memory:` for testing.
+Linked git worktrees already use the main checkout's database, so they need no flag. `--db` is useful for keeping separate databases for different subsystems, or using `:memory:` for testing.
 
 ## Schema Versioning
 

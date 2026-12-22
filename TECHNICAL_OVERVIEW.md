@@ -34,6 +34,9 @@ internal/ait/completion.go      Shell completion script generation (bash, zsh)
 internal/ait/version.go         `version` command, installed-skills status line, GitHub release check
 internal/ait/cmd_self_update.go `self-update`: download, checksum verification, binary swap, then skills check
 internal/ait/skills.go          `install-skills`: copy the embedded `claude/` files into ~/.claude
+internal/ait/page.go            Fork: `--sort`/`--limit`/`--offset` for `list` and `search`
+internal/ait/worktree.go        Fork: finds the main checkout from a linked git worktree
+internal/ait/fork_schema.go     Fork: converts databases with the fork's old migrations 5 and 6
 internal/ait/exit_error.go      Non-error exit codes (e.g. `self-update --check`)
 internal/ait/*_test.go          Unit tests (editor parsing, completion syntax, pooled-connection pragmas, version, updater, gitignore)
 claudefiles.go                  Package `aitfiles`: `go:embed claude` (at the repo root so the embed can reach `claude/`)
@@ -154,6 +157,7 @@ Commands are registered in [internal/ait/command_registry.go](internal/ait/comma
   - `5`: add `shown_by_session`/`shown_at` to `issues` for the read check
   - `6`: add `issue_aliases` for moved issues
   - `7`: add `issues.last_child_number`
+- The fork adds no numbered migration. `convertForkSchema()` runs before `runMigrations` and turns a database that has the fork's old `issues.last_child_suffix` column into upstream's schema 7 in one transaction (see [FORK.md](FORK.md)). It goes by the column, because an upstream binary may already have recorded version 7 there.
 - The app also detects a pre-migration legacy schema where `issues.id` was TEXT and upgrades it in place to integer primary keys plus `legacy_id`/`public_id`.
 
 ## Authorization / Coordination Model

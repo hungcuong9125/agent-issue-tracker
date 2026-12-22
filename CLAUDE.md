@@ -29,11 +29,22 @@ internal/ait/
   gitignore.go              Adds .ait/ to .gitignore on init
   version.go                Version command (and installed-skills status), GitHub release check
   cmd_self_update.go        self-update: download, checksum check, binary swap, skills reminder
+  page.go                   Fork: --sort/--limit/--offset for list and search
+  worktree.go               Fork: main checkout lookup from a linked git worktree
+  fork_schema.go            Fork: converts databases with the fork's old migrations 5 and 6
   skills.go                 install-skills: copies the embedded claude/ files into ~/.claude
   *_test.go                 Unit tests (editor, completion, pragmas, version, updater, gitignore)
 claudefiles.go              Package aitfiles: go:embed of claude/ (must sit at the repo root to reach it)
 claude/                     Skills, agents and command for Claude Code, embedded in the binary
 ```
+
+## This Is a Fork
+
+Upstream is `ohnotnow/agent-issue-tracker`. [FORK.md](FORK.md) lists every difference and how to take an upstream release. The rules:
+
+- Upstream's way wins. Add a fork change only for a real case that fails on the current upstream release, and keep it in its own file.
+- Never add a numbered migration or change the schema: upstream will use the next number.
+- Upstream releases come in by merge commit, never by squash or copy.
 
 ## Architecture
 

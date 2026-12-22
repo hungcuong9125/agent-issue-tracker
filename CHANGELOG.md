@@ -5,7 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+This is the changelog of a fork (see [FORK.md](FORK.md)). Entries with a version number are upstream's, except the one marked as the fork's own v1.15.0.
+
 ## [Unreleased]
+
+This fork is now upstream v1.20.4 plus the additions listed here. It used to be upstream v1.15.0 with its own fixes; upstream has since fixed most of the same defects, and its versions of those fixes replace the fork's.
+
+### Important
+- The database schema is now exactly upstream's. A database last used by an earlier build of this fork (schema 5 or 6 there) is converted when this build first opens it, in one transaction that either completes or leaves the file as it was. Issues, notes, dependencies, claims, flush history and IDs do not change, and numbers of deleted children are still not reused. An unmodified upstream v1.20.4 can use the converted database.
+- Open such a database with this build before any upstream build. Upstream v1.20.4 mistakes the fork's migrations for its own and then fails on `create --parent`, `update --parent` and others. Opening it with this build repairs that as well.
+- Replace every copy of `ait` that shares a database. The fork's last build before this one (schema 6) refuses a converted database with `schema_too_new`. Fork builds from before schema 5, such as the released v1.15.0, and upstream v1.16.0 and older open it and renumber children after a delete; the triggers that stopped them are gone, because they also blocked moving issues and `init --prefix` in upstream's builds.
+
+### Added
+- `ait` finds the main checkout's `.ait/ait.db` when run inside a linked git worktree, instead of reporting the project uninitialised. A stale or unverifiable worktree pointer, a submodule, and a worktree of a bare repository keep the directory they are in.
+- `--limit`, `--offset` and `--sort` on `list` and `search`, released in this fork's v1.15.0, carry over unchanged.
+
+### Changed
+Only for people coming from a build of this fork's master; upstream has always worked this way:
+- An empty description is refused. `update --description ""` and clearing the text in `update --human` used to empty it.
+- `update` refuses a description under half the length of the old one without `--force`. When `CLAUDE_CODE_SESSION_ID` is set, changing a title or description, and closing with a note, need a recent `ait show` in the same session.
+- `update --title ""` is no longer an error when other fields are given (the title stays), and a title of only spaces is stored empty.
+- `create --human` reads a description that starts with `@` as a file name, and a description of just `-` as standard input.
+- `flush`, `delete --cascade` and `close --cascade` are no longer a single transaction. If one is killed part-way, run it again; a repeated `flush` can appear twice in `ait log`.
+- Two `dep add` commands run at the same instant in opposite directions can both succeed and leave a cycle. Undo it with `dep remove`.
+- A database with a newer schema than the binary knows is opened rather than refused.
+
+### Fixed
+- `list --human` and `list --tree` cut long titles by characters instead of bytes. Vietnamese titles were shortened well before 45 characters and could end in half a letter.
+
+### Removed
+- `docs/ait-skills/`, a second copy of the skills, including `ait-fleet`, which upstream has dropped. Use `ait install-skills`, or `--dir` for agents other than Claude Code.
 
 ## [1.20.4] - 2026-12-09
 
@@ -102,6 +131,18 @@ The first release to come out of a full code review rather than a feature reques
 ### Added
 - Guards against blind writes, mirrored in `ant` (same flags, same error codes). `update` refuses an empty `--description` (a literal empty string, or an `@file` with nothing in it) rather than silently ignoring it. A replacement description under half the length of the existing one is refused with a new `shrink` error unless `--force` is passed, on the theory that a diff or a summary was sent where the whole text was expected; growing a description is never questioned and descriptions under 200 characters are exempt. And when `CLAUDE_CODE_SESSION_ID` is set (Claude Code sets it for every command an agent runs), `show` now records the session and time against the issue, and `update --title/--description/--human` and `close`/`cancel --note` refuse with a new `unread` error unless that same session showed the issue within the last hour. The message says which it was: never shown, shown by a different session, or shown too long ago. Runs with no session id, i.e. a person in a terminal, are never checked. The override flag is deliberately long: `--dangerously-skip-read-check`. Schema migration 5 adds the two `shown_*` columns. This came out of a session where an agent overwrote a hand-written issue it had never read; the hour-long window exists because context compaction keeps the session id but not the memory of what was read.
 - `--description -` on `create` and `update` reads the description from stdin, so a heredoc works, matching `ant --body -`. Until now a bare `-` was taken literally, which is how the agent above replaced an issue body with a single dash. With the empty-body refusal, that same command is now an error.
+
+## [1.15.0, this fork's own] - 2026-08-27
+
+The fork's tag `v1.15.0` is a different commit from upstream's release of the same number, which follows below.
+
+### Added
+- `--limit` and `--offset` on `list` and `search`, returning `total_count` and `has_more` in the JSON response.
+- `--sort oldest|newest` on `list` and `search`, by creation time.
+- `docs/issue-policy.md`, `docs/FEATURE_INTAKE.md` and the briefs in `docs/briefs/`.
+
+### Fixed
+- Issues created in the same second keep a fixed order, so pages of `list` neither repeat nor miss one.
 
 ## [1.15.0] - 2026-08-29
 
