@@ -35,7 +35,7 @@ claude/                  Claude Code skill/agent docs for using `ait`
 
 - `cmd/ait/main.go` is intentionally thin: it extracts `--db`, handles help/version shortcuts, opens `ait.App`, then delegates to `App.Run`.
 - `App.Run` in [internal/ait/app.go](/Users/billy/Documents/code/agent-issue-tracker/internal/ait/app.go) is the command router for all subcommands.
-- `Open()` in [internal/ait/store.go](/Users/billy/Documents/code/agent-issue-tracker/internal/ait/store.go) configures SQLite pragmas, ensures the schema exists, applies migrations, infers/loads the project prefix, and re-synchronizes public IDs.
+- `Open()` in [internal/ait/store.go](/Users/billy/Documents/code/agent-issue-tracker/internal/ait/store.go) configures SQLite pragmas, ensures the schema exists, applies migrations, infers/loads the project prefix, and numbers any issue that has no public ID yet.
 - Most behavior lives in a single package, `internal/ait`, split by concern rather than by large domain modules.
 
 ## Domain Model
@@ -65,6 +65,7 @@ ProjectConfig -> prefix used to generate Issue.public_id
 ### Key Fields
 
 - `issues.public_id`: user-facing stable ID such as `ait-abcde` or `ait-abcde.1`
+- `issues.last_child_suffix`: highest `.N` ever issued to a child of this issue; internal, not in any output
 - `issues.legacy_id`: preserved only for old TEXT-ID databases migrated in place
 - `issues.type`: `initiative`, `epic`, or `task`
 - `issues.status`: `open`, `in_progress`, `closed`, `cancelled`
@@ -76,10 +77,11 @@ ProjectConfig -> prefix used to generate Issue.public_id
 ## ID And Prefix Conventions
 
 - Root issues use Sqids-based IDs: `<prefix>-<sqid>`
-- Child issues are hierarchical: `<parent>.1`, `<parent>.2`, etc.
+- Child issues are hierarchical: `<parent>.1`, `<parent>.2`, etc. A new child takes one past `last_child_suffix`, so numbers can have gaps and a deleted child's number is not reissued
+- An assigned ID is never renumbered; order of `created_at` has no bearing on it
 - Prefix defaults to the git repo basename, normalized to lowercase hyphenated text
-- `init --prefix ...` updates the stored prefix and re-keys all public IDs
-- On startup, `syncPublicIDs()` repairs missing or stale public IDs
+- `init --prefix ...` updates the stored prefix and re-keys all public IDs in one transaction; each issue keeps its suffix path
+- On startup, `assignMissingPublicIDs()` numbers issues that have no public ID (the legacy upgrade path) and leaves existing IDs alone
 - Legacy issue IDs remain resolvable through `legacy_id` after migration
 
 ## Command Surface
@@ -134,12 +136,18 @@ Primary commands implemented in [internal/ait/app.go](/Users/billy/Documents/cod
 ## Schema And Migration Notes
 
 - Fresh startup creates `issues`, `issue_dependencies`, `issue_notes`, `project_config`, and `schema_version`.
-- Migrations are append-only and run one version step per transaction.
+- Migrations are append-only and run one version step per transaction, which also records that version. The version is re-read under the write lock, so concurrent processes apply a step once.
+- Binaries up to v1.15.0 recorded the version after all steps. A step whose effect is already in the schema (its `applied` probe) is recorded without being run again.
 - Current numbered migrations:
   - `1`: baseline schema
   - `2`: add claim fields to `issues`
   - `3`: add `initiative` issue type (table rebuild to update CHECK constraint)
   - `4`: add `flush_history` and `flush_history_items` tables for flush history
+  - `5`: add `issues.last_child_suffix`, seeded from the highest existing child suffix
+  - `6`: protect assigned IDs with triggers, and reserve the name `issues_v2`
+- Step 6 exists for binaries up to v1.15.0, which never check for a newer schema. Its triggers reject changing an assigned `public_id`, issuing a child suffix at or below `last_child_suffix`, and changing the stored prefix; another trigger raises `last_child_suffix` when a child is numbered. `init --prefix` lifts the triggers inside its own transaction (`rekey()`). The `issues_v2` view makes an older binary that waited out a legacy conversion fail instead of converting a second time.
+- A later step that rebuilds `issues` or `project_config` must create the step 6 triggers again: dropping a table drops them.
+- `currentSchemaVersion()` returns `schema_too_new` for a version above the last known step. `Open()` calls it before its first write.
 - The app also detects a pre-migration legacy schema where `issues.id` was TEXT and upgrades it in place to integer primary keys plus `legacy_id`/`public_id`.
 
 ## Authorization / Coordination Model
@@ -154,7 +162,7 @@ There is no user authentication or role system. Coordination is lightweight and 
 ## Testing
 
 - Framework: Go `testing`
-- Main pattern: end-to-end command tests in [main_test.go](/Users/billy/Documents/code/agent-issue-tracker/cmd/ait/main_test.go)
+- Main pattern: end-to-end command tests in [cmd/ait/main_test.go](/Users/billy/Documents/code/agent-issue-tracker/cmd/ait/main_test.go)
 - Storage strategy: `:memory:` SQLite for most tests; temp-file DBs for reopen/migration scenarios
 - Coverage emphasis:
   - creation/show/update/status transitions
@@ -164,6 +172,7 @@ There is no user authentication or role system. Coordination is lightweight and 
   - claim/unclaim behavior
   - export and flush semantics
   - migration idempotency and legacy schema upgrade
+  - older binaries on an upgraded database: set `AIT_OLD_BUILDS` to a PATH-style list of `ait` binaries to run the tests in `cmd/ait/old_binaries_test.go` that need real ones (skipped otherwise)
 - Run: `go test ./...`
 
 ## Local Development
@@ -173,9 +182,9 @@ There is no user authentication or role system. Coordination is lightweight and 
 - In-memory DB is supported for tests via `:memory:`
 - Useful commands:
   - `go test ./...`
-  - `go run . help`
-  - `go run . init --prefix ait`
-  - `go run . list --human`
+  - `go run ./cmd/ait help`
+  - `go run ./cmd/ait init --prefix ait`
+  - `go run ./cmd/ait list --human`
 
 ## External Integrations
 
@@ -187,4 +196,4 @@ There is no user authentication or role system. Coordination is lightweight and 
 - [README.md](README.md) for intended workflow and command examples
 - [internal/ait/app.go](internal/ait/app.go) for the CLI contract
 - [internal/ait/store.go](internal/ait/store.go) for the real data model and most important invariants
-- [main_test.go](main_test.go) for expected behavior and edge cases
+- [cmd/ait/main_test.go](cmd/ait/main_test.go) for expected behavior and edge cases

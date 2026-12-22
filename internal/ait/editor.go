@@ -7,17 +7,19 @@ import (
 )
 
 const editorCreateHelp = `# Enter issue details. First line is the title, everything after
-# a blank line is the description. Lines starting with # are ignored.
+# a blank line is the description. These help lines are removed on save;
+# every other line is kept, including lines starting with #.
 # Save and close the editor to create the issue; leave it empty to abort.
 `
 
 const editorUpdateHelp = `# Edit issue details. First line is the title, everything after
-# a blank line is the description. Lines starting with # are ignored.
+# a blank line is the description. These help lines are removed on save;
+# every other line is kept, including lines starting with #.
 # Save and close the editor to apply the changes; leave it empty to abort.
 `
 
 // EditIssueMessage opens $EDITOR (falling back to vi) with a template and
-// parses the result into a title and description, similar to git commit.
+// parses the result into a title and description.
 // If initialTitle/initialDescription are non-empty they are pre-populated for
 // the user to edit.
 func EditIssueMessage(initialTitle, initialDescription string) (title, description string, err error) {
@@ -34,9 +36,10 @@ func EditIssueMessage(initialTitle, initialDescription string) (title, descripti
 	defer os.Remove(tmpPath)
 
 	var body strings.Builder
+	help := editorUpdateHelp
 	if initialTitle == "" && initialDescription == "" {
+		help = editorCreateHelp
 		body.WriteString("\n")
-		body.WriteString(editorCreateHelp)
 	} else {
 		body.WriteString(initialTitle)
 		body.WriteString("\n\n")
@@ -45,8 +48,8 @@ func EditIssueMessage(initialTitle, initialDescription string) (title, descripti
 			body.WriteString("\n")
 		}
 		body.WriteString("\n")
-		body.WriteString(editorUpdateHelp)
 	}
+	body.WriteString(help)
 
 	if _, err := tmp.WriteString(body.String()); err != nil {
 		tmp.Close()
@@ -68,45 +71,49 @@ func EditIssueMessage(initialTitle, initialDescription string) (title, descripti
 		return "", "", &CLIError{Code: "io", Message: "cannot read temp file: " + err.Error(), ExitCode: 73}
 	}
 
-	return parseEditorMessage(string(data))
+	return parseEditorMessage(string(data), help, initialTitle, initialDescription)
 }
 
-// parseEditorMessage extracts a title and description from editor output.
-// The first non-comment, non-blank line is the title. Everything after the
-// next blank line (skipping comments) is the description.
-func parseEditorMessage(raw string) (title, description string, err error) {
-	var titleLine string
-	var descLines []string
-	pastTitle := false
-	pastBlank := false
+// parseEditorMessage reads back an edited issue: the first line that is not
+// blank is the title, everything after it the description. A field the user did
+// not touch is returned exactly as given, surrounding whitespace included.
+func parseEditorMessage(raw, help, initialTitle, initialDescription string) (title, description string, err error) {
+	raw = stripHelp(raw, help)
 
-	for _, line := range strings.Split(raw, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
+	title = initialTitle
+	rest, untouched := strings.CutPrefix(raw, initialTitle+"\n")
+	if !untouched || (initialTitle == "" && initialDescription == "") {
+		var first string
+		first, rest, _ = strings.Cut(strings.TrimSpace(raw), "\n")
+		if first = strings.TrimSpace(first); first == "" {
+			return "", "", &CLIError{Code: "validation", Message: "aborted: empty title", ExitCode: 1}
 		}
-
-		if !pastTitle {
-			trimmed := strings.TrimSpace(line)
-			if trimmed != "" {
-				titleLine = trimmed
-				pastTitle = true
-			}
-			continue
+		if first != strings.TrimSpace(initialTitle) {
+			title = first
 		}
-
-		if !pastBlank {
-			if strings.TrimSpace(line) == "" {
-				pastBlank = true
-			}
-			continue
-		}
-
-		descLines = append(descLines, line)
 	}
 
-	if titleLine == "" {
-		return "", "", &CLIError{Code: "validation", Message: "aborted: empty title", ExitCode: 1}
+	description = strings.TrimSpace(rest)
+	if description == strings.TrimSpace(initialDescription) {
+		description = initialDescription
+	}
+	return title, description, nil
+}
+
+// stripHelp removes the last occurrence of each help line. The template puts
+// the help last, so a description quoting the help keeps its own copy.
+func stripHelp(raw, help string) string {
+	pending := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(help), "\n") {
+		pending[line] = true
 	}
 
-	return titleLine, strings.TrimSpace(strings.Join(descLines, "\n")), nil
+	lines := strings.Split(raw, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); pending[line] {
+			delete(pending, line)
+			lines = append(lines[:i], lines[i+1:]...)
+		}
+	}
+	return strings.Join(lines, "\n")
 }

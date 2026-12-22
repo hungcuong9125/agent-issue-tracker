@@ -40,6 +40,9 @@ func RunSelfUpdate(args []string) error {
 		}
 		return &CLIError{Code: "usage", Message: err.Error(), ExitCode: 64}
 	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
 
 	exe, err := os.Executable()
 	if err != nil {

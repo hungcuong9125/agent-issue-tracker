@@ -6,7 +6,7 @@ Local-first CLI issue tracker for coding agents. Go 1.24, SQLite, single binary.
 
 - **Build**: `GOCACHE=$(pwd)/.gocache go build -o ait ./cmd/ait`
 - **Test**: `GOCACHE=$(pwd)/.gocache go test ./...`
-- **Run (dev)**: `go run . <command>`
+- **Run (dev)**: `go run ./cmd/ait <command>`
 
 ## Project Structure
 
@@ -22,7 +22,9 @@ internal/ait/
   format.go                 Human/tree list rendering, Markdown export
   completion.go             Bash/zsh completion script generation
   version.go                Version command and GitHub release check
-main_test.go                End-to-end CLI tests (in-memory and temp-file SQLite)
+cmd/ait/main_test.go        End-to-end CLI tests (in-memory and temp-file SQLite)
+internal/ait/format_test.go   Formatting and truncation unit tests
+internal/ait/config_test.go   Project root / worktree resolution unit tests
 internal/ait/version_test.go  Version comparison unit tests
 claude/                     Skills and agent docs for Claude Code integration
 ```
@@ -31,7 +33,7 @@ claude/                     Skills and agent docs for Claude Code integration
 
 - `cmd/ait/main.go` is thin: extracts `--db`, looks up command via `LookupCommand`, opens `App` only if `cmd.NeedsDB` is true.
 - `App.Run()` dispatches to command handlers in `app.go`.
-- `Open()` in `store.go` sets up pragmas, creates schema, runs migrations, infers prefix, syncs public IDs.
+- `Open()` in `store.go` sets up pragmas, creates schema, runs migrations, infers prefix, numbers issues that have no public ID.
 - Single package `internal/ait` split by concern, not by domain.
 
 ## Domain Model
@@ -39,12 +41,13 @@ claude/                     Skills and agent docs for Claude Code integration
 - **Issue types**: `initiative` > `epic` > `task` (hierarchy enforced)
 - **Statuses**: `open`, `in_progress`, `closed`, `cancelled`
 - **Priorities**: `P0`-`P4` (lexical ordering)
-- **IDs**: `<prefix>-<sqid>` for roots, `.1`, `.1.1` etc for children
+- **IDs**: `<prefix>-<sqid>` for roots, `.1`, `.1.1` etc for children. Never renumbered; gaps are normal
 - Dependencies are many-to-many with cycle detection
 - Claims use `claimed_by`/`claimed_at` fields for multi-agent coordination
 
 ## Key Invariants
 
+- A public ID keeps its issue for the issue's lifetime; only `init --prefix` rewrites IDs, and it keeps the suffix path. A deleted child's suffix is not reissued (`issues.last_child_suffix`).
 - Initiatives cannot have parents; epics can only be children of initiatives; tasks can only be children of epics or other tasks.
 - `ready` returns open/in_progress issues with no non-closed blockers, ordered by priority then creation time.
 - `list` hides closed/cancelled unless `--all` or explicit `--status`.
@@ -55,13 +58,13 @@ claude/                     Skills and agent docs for Claude Code integration
 
 ## Testing Conventions
 
-- End-to-end tests in `main_test.go` using Go `testing`.
+- End-to-end tests in `cmd/ait/main_test.go` using Go `testing`.
 - Storage: `:memory:` SQLite for most tests, temp-file DBs for migration/reopen scenarios.
 - Helper `runJSONCommand` drives `app.Run()` and unmarshals JSON output.
 
 ## Schema Migrations
 
-Four numbered migrations (baseline, claim fields, initiative type, flush history tables). Append-only, one transaction per step. Also handles legacy TEXT-ID schema upgrade.
+Six numbered migrations (baseline, claim fields, initiative type, flush history tables, highest child suffix, ID protection triggers). Append-only, one transaction per step, which also records the version. Also handles legacy TEXT-ID schema upgrade. A database with a newer version than the binary knows is refused untouched (`schema_too_new`). A step that rebuilds `issues` or `project_config` must recreate the step 6 triggers.
 
 ## Status
 

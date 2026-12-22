@@ -186,6 +186,10 @@ IDs are auto-generated with the project prefix:
 The parent-child structure is visible directly in the identifier. For a full
 three-tier setup: `proj-abc` (initiative) -> `proj-abc.1` (epic) -> `proj-abc.1.1` (task).
 
+IDs are stable: an ID keeps meaning the same issue for as long as it exists.
+Deleting a child does not renumber its siblings, so gaps are normal, and a
+deleted child's number is not reused. Only `init --prefix` changes existing IDs.
+
 ## Workflow Pattern
 
 1. **Start of session**: `ait log --last 3` for recent context, then `ait ready` to see what is unblocked
@@ -245,7 +249,14 @@ database may simply not use ait. Check with the user before initialising a
 project that isn't yours.
 
 If no prefix is set, one is inferred from the directory name. The prefix can be
-changed later with `init --prefix` — existing IDs are re-keyed automatically.
+changed later with `init --prefix` — existing IDs are re-keyed
+automatically, each keeping its own suffix.
+
+Two errors mean this copy of `ait` is older than the database: `needs a newer
+ait` in the message, or the code `schema_too_new`. The command changed nothing.
+Do not work around it or edit the database: tell the user to run
+`ait self-update` or install the current release, then retry.
+
 In a git repository, `init` also ensures `.ait/` is in `.gitignore`; outside
 one, its output carries a `note` saying that step was skipped.
 
