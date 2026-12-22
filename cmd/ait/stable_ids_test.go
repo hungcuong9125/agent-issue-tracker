@@ -346,6 +346,86 @@ func downgradeToV4(t *testing.T, raw *sql.DB) {
 	}
 }
 
+// TestUpgradeCountsNestedChildren upgrades a version 4 database holding a deep
+// tree under a prefix that ends in digits, made by this build and, when given,
+// by real old ones.
+func TestUpgradeCountsNestedChildren(t *testing.T) {
+	for _, exe := range append([]string{""}, filepath.SplitList(os.Getenv("AIT_OLD_BUILDS"))...) {
+		t.Run("made by "+filepath.Base(exe), func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "ait.db")
+			run := func(args ...string) string {
+				t.Helper()
+				out, stderr, ok := runBuild(t, exe, dbPath, args...)
+				if !ok {
+					t.Fatalf("%v: %s", args, stderr)
+				}
+				return out
+			}
+			run("init", "--prefix", "proj2024")
+			children := map[string]int{} // every issue, with its number of children
+			create := func(parent, kind string) string {
+				t.Helper()
+				args := []string{"create", "--title", fmt.Sprintf("t%d", len(children)), "--type", kind}
+				if parent != "" {
+					args = append(args, "--parent", parent)
+				}
+				var ref ait.IssueRef
+				if err := json.Unmarshal([]byte(run(args...)), &ref); err != nil {
+					t.Fatal(err)
+				}
+				if parent != "" {
+					children[parent]++
+					if want := fmt.Sprintf("%s.%d", parent, children[parent]); ref.ID != want {
+						t.Fatalf("setup: created %s, want %s", ref.ID, want)
+					}
+				}
+				children[ref.ID] = 0
+				return ref.ID
+			}
+			root := create("", "initiative")
+			// Different numbers at each level, so reading the wrong one shows.
+			create(root, "epic")
+			create(root, "epic")
+			create(root, "epic")
+			epic := create(root, "epic")
+			var task string
+			for range 11 {
+				task = create(epic, "task")
+			}
+			sub := create(task, "task")
+			create(sub, "task")
+			create(sub, "task")
+			create(task, "task")
+			create(epic, "task")
+
+			raw, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			downgradeToV4(t, raw)
+
+			a := openFile(t, dbPath)
+			// Deleted after the upgrade, so these numbers are known only as counted.
+			for _, last := range []string{sub + ".2", task + ".2", epic + ".12"} {
+				runJSONCommand[map[string]any](t, a, []string{"delete", last, "--force"}, nil)
+				delete(children, last)
+			}
+			for parent, count := range children {
+				if parent == root {
+					continue
+				}
+				if got, want := createIssue(t, a, "--title", "next", "--parent", parent), fmt.Sprintf("%s.%d", parent, count+1); got != want {
+					t.Errorf("next child is %s, want %s", got, want)
+				}
+			}
+			if got := createIssue(t, a, "--title", "next", "--type", "epic", "--parent", root); got != root+".5" {
+				t.Errorf("next child is %s, want %s.5", got, root)
+			}
+		})
+	}
+}
+
 func TestParallelProcessesUpgradeOnce(t *testing.T) {
 	commands := make([][]string, 8)
 	for i := range commands {
@@ -435,6 +515,39 @@ func TestHumanUpdateWithoutEditsChangesNothing(t *testing.T) {
 			expectCLIError(t, err, "validation", 65)
 		})
 	}
+}
+
+func TestHumanUpdateStoresAnEmptiedDescription(t *testing.T) {
+	for name, tc := range map[string]struct{ script, title string }{
+		"with a new title":      {`{ echo New; grep '^#' "$1"; } > "$1.n" && mv "$1.n" "$1"`, "New"},
+		"description only":      {`{ printf 'Old\n\n'; grep '^#' "$1"; } > "$1.n" && mv "$1.n" "$1"`, "Old"},
+		"help erased too":       {`echo Old > "$1"`, "Old"},
+		"no newline at the end": {`printf Old > "$1"`, "Old"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			testApp(t, func(ctx context.Context, a *ait.App) {
+				id := createIssue(t, a, "--title", "Old", "--description", "Intro\n\nmore")
+				scriptEditor(t, tc.script)
+				var updated ait.Issue
+				runJSONCommand(t, a, []string{"update", id, "--human", "--long"}, &updated)
+				if updated.Title != tc.title || updated.Description != "" {
+					t.Fatalf("got %q / %q, want %q and no description", updated.Title, updated.Description, tc.title)
+				}
+			})
+		})
+	}
+
+	t.Run("flag is unchanged", func(t *testing.T) {
+		testApp(t, func(ctx context.Context, a *ait.App) {
+			id := createIssue(t, a, "--title", "Old", "--description", "body")
+			expectCLIError(t, runExpectError(t, a, []string{"update", id, "--description", ""}), "validation", 65)
+			var updated ait.Issue
+			runJSONCommand(t, a, []string{"update", id, "--description", "", "--title", "New", "--long"}, &updated)
+			if updated.Title != "New" || updated.Description != "body" {
+				t.Fatalf("got %q / %q, want New / body", updated.Title, updated.Description)
+			}
+		})
+	})
 }
 
 func TestHumanEditsKeepHeadingsAndDropHelp(t *testing.T) {

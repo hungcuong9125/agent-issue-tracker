@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ohnotnow/agent-issue-tracker/internal/ait"
@@ -152,9 +153,10 @@ func TestOldBuildOnDatabaseWithoutGaps(t *testing.T) {
 func TestMixedBuildsKeepIDs(t *testing.T) {
 	builds := append([]string{""}, oldBuilds(t)...)
 	for seed := int64(1); seed <= 4; seed++ {
+		_, raw, dbPath := fileApp(t) // swaps os.Stdout, so not in parallel
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			t.Parallel()
 			rng := rand.New(rand.NewSource(seed))
-			_, raw, dbPath := fileApp(t)
 			meaning := map[string]string{}
 			prefix, stopped, worked := "aud", 0, 0
 			for step := 0; step < 50; step++ {
@@ -236,24 +238,46 @@ func TestMixedBuildsKeepIDs(t *testing.T) {
 // already spoil a legacy database between themselves.
 func TestLegacyUpgradeRacingOldBuilds(t *testing.T) {
 	builds := oldBuilds(t)
-	for round := 0; round < 60; round++ {
-		dbPath := legacyDatabase(t)
-		cmd := exec.Command(builds[round%len(builds)], "--db", dbPath, "list")
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
+	const workers, rounds = 4, 15
+	var databases [workers][rounds]string
+	for w := range databases {
+		for r := range databases[w] {
+			databases[w][r] = legacyDatabase(t)
 		}
-		runBuild(t, "", dbPath, "list")
-		_ = cmd.Wait() // it may be stopped; only its effect matters
-		a, err := ait.Open(context.Background(), dbPath)
-		if err != nil {
-			t.Fatalf("round %d: cannot open afterwards: %v", round, err)
-		}
-		for id, title := range map[string]string{"old-epic": "E", "old-a": "A", "old-b": "B"} {
-			if got := titleOf(t, a, id); got != title {
-				t.Errorf("round %d: %s resolves to %q, want %q", round, id, got, title)
+	}
+	var wg sync.WaitGroup
+	for w := range databases {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r, dbPath := range databases[w] {
+				cmd := exec.Command(builds[r%len(builds)], "--db", dbPath, "list")
+				if err := cmd.Start(); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, stderr, ok := runBuild(t, "", dbPath, "list"); !ok && !strings.Contains(stderr, "database is locked") {
+					t.Errorf("this build: %s", stderr)
+				}
+				_ = cmd.Wait() // it may be stopped; only its effect matters
 			}
+		}()
+	}
+	wg.Wait()
+
+	for w := range databases {
+		for r, dbPath := range databases[w] {
+			a, err := ait.Open(context.Background(), dbPath)
+			if err != nil {
+				t.Fatalf("%d/%d: cannot open afterwards: %v", w, r, err)
+			}
+			for id, title := range map[string]string{"old-epic": "E", "old-a": "A", "old-b": "B"} {
+				if got := titleOf(t, a, id); got != title {
+					t.Errorf("%d/%d: %s resolves to %q, want %q", w, r, id, got, title)
+				}
+			}
+			a.Close()
 		}
-		a.Close()
 	}
 }
 

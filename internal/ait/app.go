@@ -737,17 +737,15 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 		return err
 	}
 
+	setTitle, setDescription := *title != "", *description != ""
 	if *human {
 		edTitle, edDesc, err := EditIssueMessage(current.Title, current.Description)
 		if err != nil {
 			return err
 		}
-		if edTitle != current.Title {
-			*title = edTitle
-		}
-		if edDesc != current.Description {
-			*description = edDesc
-		}
+		// Compared with what is stored, so an emptied description is an edit.
+		*title, setTitle = edTitle, edTitle != current.Title
+		*description, setDescription = edDesc, edDesc != current.Description
 	}
 	if *status != "" {
 		if err := ValidateStatus(*status); err != nil {
@@ -772,11 +770,11 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 	var sets []string
 	var params []any
 
-	if *title != "" {
+	if setTitle {
 		sets = append(sets, "title = ?")
 		params = append(params, strings.TrimSpace(*title))
 	}
-	if *description != "" {
+	if setDescription {
 		sets = append(sets, "description = ?")
 		params = append(params, strings.TrimSpace(*description))
 	}
