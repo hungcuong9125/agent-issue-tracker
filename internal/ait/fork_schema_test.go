@@ -153,28 +153,50 @@ func TestForkSchemaBecomesUpstreamSchema(t *testing.T) {
 	}
 }
 
+// The next child after conversion must take a number that neither the fork's
+// counter nor upstream's has handed out, whether or not a child is left to show it.
 func TestForkSchemaDeletedChildNumberIsNotReissued(t *testing.T) {
-	path := loadForkDB(t, 6)
-	app, err := Open(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer app.Close()
+	// Upstream can create children only in a schema 5 database; in schema 6 it
+	// lacks issue_aliases. Here it created "Epic one".6 and .7 and deleted both.
+	upstreamAhead := []string{pretendUpstreamOpened(5), `UPDATE issues SET last_child_number = 7 WHERE title = 'Epic one'`}
+	// "Has one child" then has no child left, and had numbers 1 and 2.
+	lastChildDeleted := `DELETE FROM issues WHERE title = 'After re-key'`
 
-	// Task 6 was the highest child of this epic and was deleted by the fork.
-	var parent string
-	if err := app.db.QueryRow(`SELECT public_id FROM issues WHERE title = 'Epic one'`).Scan(&parent); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Run(context.Background(), []string{"create", "--title", "Newcomer", "--parent", parent}); err != nil {
-		t.Fatal(err)
-	}
-	var got string
-	if err := app.db.QueryRow(`SELECT public_id FROM issues WHERE title = 'Newcomer'`).Scan(&got); err != nil {
-		t.Fatal(err)
-	}
-	if want := parent + ".7"; got != want {
-		t.Fatalf("new child got %s, want %s", got, want)
+	for _, tc := range []struct {
+		name    string
+		version int
+		extra   []string
+		parent  string
+		want    string
+	}{
+		{"highest child deleted", 6, nil, "Epic one", ".7"},
+		{"upstream counter ahead", 5, upstreamAhead, "Epic one", ".8"},
+		{"fork counter ahead of upstream's", 5, upstreamAhead, "Has one child", ".3"},
+		{"every child deleted, schema 5", 5, []string{lastChildDeleted}, "Has one child", ".3"},
+		{"every child deleted, schema 6", 6, []string{lastChildDeleted}, "Has one child", ".3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, err := Open(context.Background(), loadForkDB(t, tc.version, tc.extra...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.Close()
+
+			publicID := func(title string) (id string) {
+				t.Helper()
+				if err := app.db.QueryRow(`SELECT public_id FROM issues WHERE title = ?`, title).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			parent := publicID(tc.parent)
+			if err := app.Run(context.Background(), []string{"create", "--title", "Newcomer", "--parent", parent}); err != nil {
+				t.Fatal(err)
+			}
+			if got := publicID("Newcomer"); got != parent+tc.want {
+				t.Fatalf("new child got %s, want %s", got, parent+tc.want)
+			}
+		})
 	}
 }
 
