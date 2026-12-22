@@ -537,12 +537,22 @@ func TestHumanUpdateStoresAnEmptiedDescription(t *testing.T) {
 		})
 	}
 
-	t.Run("flag is unchanged", func(t *testing.T) {
+	t.Run("explicit empty flag clears", func(t *testing.T) {
 		testApp(t, func(ctx context.Context, a *ait.App) {
 			id := createIssue(t, a, "--title", "Old", "--description", "body")
-			expectCLIError(t, runExpectError(t, a, []string{"update", id, "--description", ""}), "validation", 65)
 			var updated ait.Issue
-			runJSONCommand(t, a, []string{"update", id, "--description", "", "--title", "New", "--long"}, &updated)
+			runJSONCommand(t, a, []string{"update", id, "--description", "", "--long"}, &updated)
+			if updated.Title != "Old" || updated.Description != "" {
+				t.Fatalf("got %q / %q, want Old and no description", updated.Title, updated.Description)
+			}
+		})
+	})
+
+	t.Run("omitted flag keeps description", func(t *testing.T) {
+		testApp(t, func(ctx context.Context, a *ait.App) {
+			id := createIssue(t, a, "--title", "Old", "--description", "body")
+			var updated ait.Issue
+			runJSONCommand(t, a, []string{"update", id, "--title", "New", "--long"}, &updated)
 			if updated.Title != "New" || updated.Description != "body" {
 				t.Fatalf("got %q / %q, want New / body", updated.Title, updated.Description)
 			}

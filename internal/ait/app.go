@@ -737,7 +737,8 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 		return err
 	}
 
-	setTitle, setDescription := *title != "", *description != ""
+	// An explicit --description "" clears the description.
+	setTitle, setDescription := *title != "", descriptionRequested
 	if *human {
 		edTitle, edDesc, err := EditIssueMessage(current.Title, current.Description)
 		if err != nil {
