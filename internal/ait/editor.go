@@ -12,7 +12,8 @@ const editorCreateHelp = `# Enter issue details. First line is the title, everyt
 `
 
 const editorUpdateHelp = `# Edit issue details. First line is the title, everything after
-# a blank line is the description. Lines starting with # are ignored.
+# a blank line is the description. These help lines are removed on save;
+# every other line is kept, including lines starting with #.
 # Save and close the editor to apply the changes; leave it empty to abort.
 `
 
@@ -34,7 +35,8 @@ func EditIssueMessage(initialTitle, initialDescription string) (title, descripti
 	defer os.Remove(tmpPath)
 
 	var body strings.Builder
-	if initialTitle == "" && initialDescription == "" {
+	creating := initialTitle == "" && initialDescription == ""
+	if creating {
 		body.WriteString("\n")
 		body.WriteString(editorCreateHelp)
 	} else {
@@ -68,7 +70,53 @@ func EditIssueMessage(initialTitle, initialDescription string) (title, descripti
 		return "", "", &CLIError{Code: "io", Message: "cannot read temp file: " + err.Error(), ExitCode: 73}
 	}
 
-	return parseEditorMessage(string(data))
+	if creating {
+		return parseEditorMessage(string(data))
+	}
+	return parseEditorUpdate(string(data), initialTitle, initialDescription)
+}
+
+// parseEditorUpdate reads back an edited issue. A field the user did not touch
+// is returned exactly as stored, surrounding whitespace included.
+func parseEditorUpdate(raw, initialTitle, initialDescription string) (title, description string, err error) {
+	raw = stripUpdateHelp(raw)
+
+	title = initialTitle
+	rest, untouched := strings.CutPrefix(raw, initialTitle+"\n")
+	if !untouched {
+		var first string
+		first, rest, _ = strings.Cut(strings.TrimSpace(raw), "\n")
+		if first = strings.TrimSpace(first); first == "" {
+			return "", "", &CLIError{Code: "validation", Message: "aborted: empty title", ExitCode: 1}
+		}
+		if first != strings.TrimSpace(initialTitle) {
+			title = first
+		}
+	}
+
+	description = strings.TrimSpace(rest)
+	if description == strings.TrimSpace(initialDescription) {
+		description = initialDescription
+	}
+	return title, description, nil
+}
+
+// stripUpdateHelp removes the last occurrence of each help line. The template
+// puts the help last, so a description quoting the help keeps its own copy.
+func stripUpdateHelp(raw string) string {
+	help := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(editorUpdateHelp), "\n") {
+		help[line] = true
+	}
+
+	lines := strings.Split(raw, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); help[line] {
+			delete(help, line)
+			lines = append(lines[:i], lines[i+1:]...)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // parseEditorMessage extracts a title and description from editor output.

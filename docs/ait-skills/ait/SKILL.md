@@ -120,9 +120,8 @@ It is deliberately guarded:
 - nothing happens without `--force` (exit 65, error code `confirmation`);
 - an issue that has children is refused unless you also pass `--cascade`.
 
-Deleting a child also rekeys its surviving siblings (e.g. `.2` becomes `.1`),
-so re-read the IDs of siblings after a delete rather than trusting a
-previously recorded ID.
+Deleting a child leaves its siblings' IDs unchanged, and its number is not
+given to a later child.
 
 Reach for `cancel` or `close` (which keep an auditable record) when you're
 closing out real work. Use `delete` only when an issue genuinely should never
@@ -228,6 +227,10 @@ IDs are auto-generated with the project prefix:
 The parent-child structure is visible directly in the identifier. For a full
 three-tier setup: `proj-abc` (initiative) -> `proj-abc.1` (epic) -> `proj-abc.1.1` (task).
 
+IDs are stable: an ID keeps meaning the same issue for as long as it exists.
+Deleting a child does not renumber its siblings, so gaps are normal, and a
+deleted child's number is not reused. Only `init --prefix` changes existing IDs.
+
 ## Workflow Pattern
 
 1. **Start of session**: `ait log --last 3` for recent context, then `ait ready` to see what is unblocked
@@ -289,7 +292,8 @@ reflexively — a project without an ait database may simply not use ait. Check
 with the Lead or Human before initialising a project that isn't yours.
 
 If no prefix is set, one is inferred from the directory name. The prefix can be
-changed later with `init --prefix` — existing IDs are re-keyed automatically.
+changed later with `init --prefix` — existing IDs are re-keyed
+automatically, each keeping its own suffix.
 In a git repository, `init` also ensures `.ait/` is in `.gitignore`; outside
 one, its output carries a `note` saying that step was skipped.
 

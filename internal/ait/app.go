@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 )
 
@@ -57,20 +56,21 @@ func (a *App) runInit(ctx context.Context, args []string) error {
 
 	var (
 		resolved string
-		err      error
+		rekeyed  int
 	)
-
-	if explicit {
-		resolved, err = a.setProjectPrefix(ctx, *prefix)
-	} else {
-		resolved, err = a.ensureProjectPrefix(ctx)
-	}
-	if err != nil {
+	// One transaction, so no issue can be created under the old prefix midway.
+	if err := a.withTx(ctx, func(tx *App) error {
+		var err error
+		if !explicit {
+			resolved, err = tx.ensureProjectPrefix(ctx)
+			return err
+		}
+		if resolved, err = tx.setProjectPrefix(ctx, *prefix); err != nil {
+			return err
+		}
+		rekeyed, err = tx.rekeyPublicIDs(ctx, resolved)
 		return err
-	}
-
-	rekeyed, err := syncPublicIDs(ctx, a.db, resolved, explicit)
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
@@ -183,14 +183,12 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 		parentInternalID = resolvedParentID
 	}
 
-	prefix, err := a.ensureProjectPrefix(ctx)
-	if err != nil {
-		return err
-	}
-
 	var internalID int64
 	err = a.withTx(ctx, func(tx *App) error {
-		var err error
+		prefix, err := tx.ensureProjectPrefix(ctx)
+		if err != nil {
+			return err
+		}
 		internalID, err = tx.insertIssue(ctx, prefix, *issueType, *title, *description, *priority, parentInternalID)
 		return err
 	})
@@ -209,8 +207,7 @@ func (a *App) runCreate(ctx context.Context, args []string) error {
 	return PrintJSON(NewIssueRef(created))
 }
 
-// insertIssue inserts the row and assigns its public_id. A child takes one
-// past the highest existing sibling suffix, so deleted siblings never collide.
+// insertIssue inserts the row and assigns its public_id.
 func (a *App) insertIssue(ctx context.Context, prefix, issueType, title, description, priority string, parentInternalID any) (int64, error) {
 	now := NowUTC()
 	result, err := a.q.ExecContext(
@@ -235,48 +232,10 @@ func (a *App) insertIssue(ctx context.Context, prefix, issueType, title, descrip
 		return 0, err
 	}
 
-	var publicID string
-	if parentInternalID == nil {
-		publicID, err = RootPublicID(prefix, internalID)
-		if err != nil {
-			return 0, err
-		}
-	} else {
-		var parentPublicID string
-		if err := a.q.QueryRowContext(ctx, `SELECT public_id FROM issues WHERE id = ?`, parentInternalID).Scan(&parentPublicID); err != nil {
-			return 0, err
-		}
-		next, err := a.nextChildSuffix(ctx, parentInternalID, parentPublicID)
-		if err != nil {
-			return 0, err
-		}
-		publicID = fmt.Sprintf("%s.%d", parentPublicID, next)
-	}
-
-	if _, err := a.q.ExecContext(ctx, `UPDATE issues SET public_id = ? WHERE id = ?`, publicID, internalID); err != nil {
+	if err := a.assignPublicID(ctx, prefix, internalID, parentInternalID); err != nil {
 		return 0, err
 	}
 	return internalID, nil
-}
-
-func (a *App) nextChildSuffix(ctx context.Context, parentInternalID any, parentPublicID string) (int, error) {
-	rows, err := a.q.QueryContext(ctx, `SELECT public_id FROM issues WHERE parent_id = ? AND public_id IS NOT NULL`, parentInternalID)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-
-	highest := 0
-	for rows.Next() {
-		var publicID string
-		if err := rows.Scan(&publicID); err != nil {
-			return 0, err
-		}
-		if n, err := strconv.Atoi(strings.TrimPrefix(publicID, parentPublicID+".")); err == nil && n > highest {
-			highest = n
-		}
-	}
-	return highest + 1, rows.Err()
 }
 
 func (a *App) runShow(ctx context.Context, args []string) error {
@@ -784,10 +743,10 @@ func (a *App) runUpdate(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		if edTitle != strings.TrimSpace(current.Title) {
+		if edTitle != current.Title {
 			*title = edTitle
 		}
-		if edDesc != strings.TrimSpace(current.Description) {
+		if edDesc != current.Description {
 			*description = edDesc
 		}
 	}

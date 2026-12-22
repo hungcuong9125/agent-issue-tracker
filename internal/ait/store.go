@@ -91,12 +91,13 @@ func Open(ctx context.Context, dbPath string) (*App, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := ensureSchema(ctx, db); err != nil {
+	app := &App{db: db, q: db, dbPath: dbPath, created: created}
+	if err := app.ensureSchema(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
 
-	return &App{db: db, q: db, dbPath: dbPath, created: created}, nil
+	return app, nil
 }
 
 // RequireInitialised returns the "uninitialised" error when the database file
@@ -500,35 +501,44 @@ func DatabasePath() (string, error) {
 	return filepath.Join(root, ".ait", "ait.db"), nil
 }
 
-func ensureSchema(ctx context.Context, db *sql.DB) error {
-	legacy, err := usesLegacyIssueSchema(ctx, db)
+func (a *App) ensureSchema(ctx context.Context) error {
+	legacy, err := usesLegacyIssueSchema(ctx, a.db)
 	if err != nil {
 		return err
 	}
 	if legacy {
-		if err := migrateLegacySchema(ctx, db); err != nil {
+		if err := migrateLegacySchema(ctx, a.db); err != nil {
 			return err
 		}
 	}
 
-	if err := runMigrations(ctx, db); err != nil {
+	if err := runMigrations(ctx, a.db); err != nil {
 		return err
 	}
 
-	prefix, err := ensureProjectPrefix(ctx, db)
+	prefix, err := a.ensureProjectPrefix(ctx)
 	if err != nil {
 		return err
 	}
 
-	_, err = syncPublicIDs(ctx, db, prefix, false)
-	return err
+	// Only a database with unnumbered issues needs the write lock here.
+	var missing bool
+	if err := a.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM issues WHERE public_id IS NULL OR public_id = '')`,
+	).Scan(&missing); err != nil || !missing {
+		return err
+	}
+	return a.withTx(ctx, func(tx *App) error {
+		_, err := tx.assignMissingPublicIDs(ctx, prefix)
+		return err
+	})
 }
 
 func dependencyAlreadyExists(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "unique")
 }
 
-func usesLegacyIssueSchema(ctx context.Context, db *sql.DB) (bool, error) {
+func usesLegacyIssueSchema(ctx context.Context, db querier) (bool, error) {
 	if !tableExists(ctx, db, "issues") {
 		return false, nil
 	}
@@ -569,7 +579,7 @@ func usesLegacyIssueSchema(ctx context.Context, db *sql.DB) (bool, error) {
 	return usesTextID && !hasPublicID, nil
 }
 
-func tableExists(ctx context.Context, db *sql.DB, name string) bool {
+func tableExists(ctx context.Context, db querier, name string) bool {
 	row := db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, name)
 	var found int
 	return row.Scan(&found) == nil
@@ -581,6 +591,12 @@ func migrateLegacySchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+
+	// Another process may have converted the database while we waited for the
+	// lock; converting twice would overwrite legacy_id with integer ids.
+	if legacy, err := usesLegacyIssueSchema(ctx, tx); err != nil || !legacy {
+		return err
+	}
 
 	statements := []string{
 		`CREATE TABLE issues_v2 (
@@ -1229,97 +1245,148 @@ func (a *App) allDescendantsTerminal(ctx context.Context, parentID int64) (bool,
 	return true, nil
 }
 
-// syncPublicIDs reassigns hierarchical public IDs across the issue tree and
-// returns the number of issues whose public_id actually changed — the natural
-// "how many IDs did this re-key touch" signal surfaced by init.
-func syncPublicIDs(ctx context.Context, db *sql.DB, prefix string, forceRoot bool) (int, error) {
-	type issueNode struct {
-		id       int64
-		parentID sql.NullInt64
-		publicID sql.NullString
+// assignPublicID numbers one issue. A child takes the next suffix its parent
+// has never issued, so a deleted child's ID is not handed to a later one.
+func (a *App) assignPublicID(ctx context.Context, prefix string, id int64, parentID any) error {
+	var publicID string
+	if parentID == nil {
+		var err error
+		if publicID, err = RootPublicID(prefix, id); err != nil {
+			return err
+		}
+	} else {
+		// The live siblings are consulted too: a binary older than migration 5
+		// sharing this database adds children without raising the counter.
+		var parentPublicID string
+		var suffix int64
+		if err := a.q.QueryRowContext(ctx,
+			`UPDATE issues SET last_child_suffix = 1 + MAX(last_child_suffix, COALESCE((
+				SELECT MAX(CAST(substr(c.public_id, length(rtrim(c.public_id, '0123456789')) + 1) AS INTEGER))
+				FROM issues c
+				WHERE c.parent_id = issues.id
+			), 0))
+			 WHERE id = ?
+			 RETURNING public_id, last_child_suffix`,
+			parentID,
+		).Scan(&parentPublicID, &suffix); err != nil {
+			return err
+		}
+		publicID = fmt.Sprintf("%s.%d", parentPublicID, suffix)
 	}
 
-	rows, err := db.QueryContext(
-		ctx,
-		`SELECT id, parent_id, public_id
-		 FROM issues
-		 ORDER BY created_at ASC, id ASC`,
+	_, err := a.q.ExecContext(ctx, `UPDATE issues SET public_id = ? WHERE id = ?`, publicID, id)
+	return err
+}
+
+// assignMissingPublicIDs numbers issues that have no public ID, parents before
+// children and siblings in creation order, and returns how many it numbered.
+// Existing IDs are never touched.
+func (a *App) assignMissingPublicIDs(ctx context.Context, prefix string) (int, error) {
+	rows, err := a.q.QueryContext(ctx,
+		`WITH RECURSIVE tree(id, depth) AS (
+			SELECT id, 0 FROM issues WHERE parent_id IS NULL
+			UNION ALL
+			SELECT c.id, tree.depth + 1 FROM issues c JOIN tree ON c.parent_id = tree.id
+		)
+		SELECT i.id, i.parent_id
+		FROM tree JOIN issues i ON i.id = tree.id
+		WHERE i.public_id IS NULL OR i.public_id = ''
+		ORDER BY tree.depth ASC, i.created_at ASC, i.id ASC`,
 	)
 	if err != nil {
 		return 0, err
 	}
+	defer rows.Close()
 
-	nodes := make(map[int64]issueNode)
-	children := make(map[int64][]int64)
-	roots := make([]int64, 0)
-
+	type unnumbered struct {
+		id       int64
+		parentID any
+	}
+	var pending []unnumbered
 	for rows.Next() {
-		var node issueNode
-		if err := rows.Scan(&node.id, &node.parentID, &node.publicID); err != nil {
-			rows.Close()
+		var u unnumbered
+		if err := rows.Scan(&u.id, &u.parentID); err != nil {
 			return 0, err
 		}
-		nodes[node.id] = node
-		if node.parentID.Valid {
-			children[node.parentID.Int64] = append(children[node.parentID.Int64], node.id)
-		} else {
-			roots = append(roots, node.id)
-		}
+		pending = append(pending, u)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return 0, err
 	}
 	rows.Close()
 
-	tx, err := db.BeginTx(ctx, nil)
+	for _, u := range pending {
+		if err := a.assignPublicID(ctx, prefix, u.id, u.parentID); err != nil {
+			return 0, err
+		}
+	}
+	return len(pending), nil
+}
+
+// rekeyPublicIDs moves every issue under the given prefix, keeping its suffix
+// path, and returns the number of issues whose public_id actually changed.
+func (a *App) rekeyPublicIDs(ctx context.Context, prefix string) (int, error) {
+	rows, err := a.q.QueryContext(ctx,
+		`WITH RECURSIVE tree(id, root_id) AS (
+			SELECT id, id FROM issues WHERE parent_id IS NULL
+			UNION ALL
+			SELECT c.id, tree.root_id FROM issues c JOIN tree ON c.parent_id = tree.id
+		)
+		SELECT i.id, tree.root_id, i.public_id
+		FROM tree JOIN issues i ON i.id = tree.id
+		WHERE i.public_id != ''
+		ORDER BY i.id ASC`,
+	)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer rows.Close()
 
-	rewritten := 0
-	var assign func(issueID int64, expected string) error
-	assign = func(issueID int64, expected string) error {
-		node := nodes[issueID]
-		if !node.publicID.Valid || node.publicID.String != expected {
-			if _, err := tx.ExecContext(ctx, `UPDATE issues SET public_id = ? WHERE id = ?`, expected, issueID); err != nil {
-				return err
-			}
-			node.publicID = sql.NullString{String: expected, Valid: true}
-			nodes[issueID] = node
-			rewritten++
-		}
-
-		for idx, childID := range children[issueID] {
-			childPublicID := fmt.Sprintf("%s.%d", expected, idx+1)
-			if err := assign(childID, childPublicID); err != nil {
-				return err
-			}
-		}
-
-		return nil
+	type change struct {
+		id       int64
+		publicID string
 	}
-
-	for _, issueID := range roots {
-		node := nodes[issueID]
-		expected := ""
-		if !forceRoot && node.publicID.Valid && node.publicID.String != "" {
-			expected = node.publicID.String
-		} else {
-			expected, err = RootPublicID(prefix, issueID)
-			if err != nil {
-				return 0, err
-			}
+	var changes []change
+	taken := make(map[string]bool)
+	for rows.Next() {
+		var id, rootID int64
+		var current string
+		if err := rows.Scan(&id, &rootID, &current); err != nil {
+			return 0, err
 		}
+		next, err := RootPublicID(prefix, rootID)
+		if err != nil {
+			return 0, err
+		}
+		if dot := strings.IndexByte(current, '.'); dot >= 0 {
+			next += current[dot:]
+		}
+		if next == current {
+			taken[next] = true
+			continue
+		}
+		changes = append(changes, change{id: id, publicID: next})
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	rows.Close()
 
-		if err := assign(issueID, expected); err != nil {
+	rekeyed := 0
+	for _, c := range changes {
+		// Siblings left under two prefixes by an older binary can share a
+		// suffix; the second one is numbered afresh below.
+		var publicID any
+		if !taken[c.publicID] {
+			taken[c.publicID] = true
+			publicID = c.publicID
+			rekeyed++
+		}
+		if _, err := a.q.ExecContext(ctx, `UPDATE issues SET public_id = ? WHERE id = ?`, publicID, c.id); err != nil {
 			return 0, err
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return rewritten, nil
+	assigned, err := a.assignMissingPublicIDs(ctx, prefix)
+	return rekeyed + assigned, err
 }

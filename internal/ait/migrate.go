@@ -13,6 +13,10 @@ type migration struct {
 	version     int
 	description string
 	apply       func(ctx context.Context, tx *sql.Tx) error
+	// applied reports that the step's effect is already present: older binaries
+	// recorded the version only after all steps had committed, so an interrupted
+	// upgrade can hold steps it does not mention. Unset when apply is repeatable.
+	applied func(ctx context.Context, tx *sql.Tx) (bool, error)
 }
 
 // migrations is the ordered list of all schema migrations. The baseline
@@ -76,6 +80,7 @@ var migrations = []migration{
 	{
 		version:     2,
 		description: "add issue claiming columns",
+		applied:     issuesTableContains("claimed_at"),
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			statements := []string{
 				`ALTER TABLE issues ADD COLUMN claimed_by TEXT NULL;`,
@@ -92,6 +97,7 @@ var migrations = []migration{
 	{
 		version:     3,
 		description: "add initiative issue type",
+		applied:     issuesTableContains("'initiative'"),
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			// SQLite cannot ALTER CHECK constraints, so we rebuild the
 			// issues table. To avoid FK-reference rewriting problems
@@ -172,6 +178,9 @@ var migrations = []migration{
 	{
 		version:     4,
 		description: "add flush history tables",
+		applied: func(ctx context.Context, tx *sql.Tx) (bool, error) {
+			return tableExists(ctx, tx, "flush_history"), nil
+		},
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			statements := []string{
 				`CREATE TABLE flush_history (
@@ -200,11 +209,44 @@ var migrations = []migration{
 			return nil
 		},
 	},
+	{
+		version:     5,
+		description: "remember the highest child suffix ever issued",
+		applied:     issuesTableContains("last_child_suffix"),
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			statements := []string{
+				`ALTER TABLE issues ADD COLUMN last_child_suffix INTEGER NOT NULL DEFAULT 0;`,
+				`UPDATE issues SET last_child_suffix = COALESCE((
+					SELECT MAX(CAST(substr(c.public_id, length(rtrim(c.public_id, '0123456789')) + 1) AS INTEGER))
+					FROM issues c
+					WHERE c.parent_id = issues.id
+				), 0);`,
+			}
+			for _, stmt := range statements {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return fmt.Errorf("migration 5: %w", err)
+				}
+			}
+			return nil
+		},
+	},
+}
+
+// issuesTableContains probes the stored CREATE TABLE text of issues, which
+// SQLite keeps current across ALTER TABLE.
+func issuesTableContains(fragment string) func(context.Context, *sql.Tx) (bool, error) {
+	return func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		var found bool
+		err := tx.QueryRowContext(ctx,
+			`SELECT instr(sql, ?) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'issues'`, fragment,
+		).Scan(&found)
+		return found, err
+	}
 }
 
 // currentSchemaVersion returns the version recorded in schema_version,
 // or 0 if the table does not exist or has no row yet.
-func currentSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
+func currentSchemaVersion(ctx context.Context, db querier) (int, error) {
 	if !tableExists(ctx, db, "schema_version") {
 		// If the issues table already exists, this is a pre-migration
 		// database that is already at the baseline schema (version 1).
@@ -224,10 +266,8 @@ func currentSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
 	return version, nil
 }
 
-// setSchemaVersion records the current schema version. Called outside
-// the migration transaction so it works with both fresh and existing DBs.
-func setSchemaVersion(ctx context.Context, db *sql.DB, version int) error {
-	_, err := db.ExecContext(ctx,
+func setSchemaVersion(ctx context.Context, tx *sql.Tx, version int) error {
+	_, err := tx.ExecContext(ctx,
 		`INSERT INTO schema_version (id, version, updated_at)
 		 VALUES (1, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at`,
@@ -236,8 +276,8 @@ func setSchemaVersion(ctx context.Context, db *sql.DB, version int) error {
 	return err
 }
 
-// runMigrations applies all pending migrations in order. Each migration
-// runs in its own transaction for isolation.
+// runMigrations applies all pending migrations in order, each in its own
+// transaction together with the version it reaches.
 func runMigrations(ctx context.Context, db *sql.DB) error {
 	// Ensure the schema_version table exists before anything else.
 	if _, err := db.ExecContext(ctx,
@@ -259,26 +299,42 @@ func runMigrations(ctx context.Context, db *sql.DB) error {
 		if m.version <= current {
 			continue
 		}
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("migration %d (%s): begin tx: %w", m.version, m.description, err)
-		}
-		if err := m.apply(ctx, tx); err != nil {
-			tx.Rollback()
+		if err := runMigration(ctx, db, m); err != nil {
 			return fmt.Errorf("migration %d (%s): %w", m.version, m.description, err)
 		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migration %d (%s): commit: %w", m.version, m.description, err)
-		}
+	}
+	return nil
+}
+
+func runMigration(ctx context.Context, db *sql.DB, m migration) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Another process may have taken this step while we waited for the lock.
+	current, err := currentSchemaVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if current >= m.version {
+		return nil
 	}
 
-	// Record the final version (handles both fresh DB and upgrades).
-	latest := migrations[len(migrations)-1].version
-	if latest > current {
-		if err := setSchemaVersion(ctx, db, latest); err != nil {
+	done := false
+	if m.applied != nil {
+		if done, err = m.applied(ctx, tx); err != nil {
 			return err
 		}
 	}
-
-	return nil
+	if !done {
+		if err := m.apply(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if err := setSchemaVersion(ctx, tx, m.version); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

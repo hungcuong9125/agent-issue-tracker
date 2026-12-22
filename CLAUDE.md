@@ -33,7 +33,7 @@ claude/                     Skills and agent docs for Claude Code integration
 
 - `cmd/ait/main.go` is thin: extracts `--db`, looks up command via `LookupCommand`, opens `App` only if `cmd.NeedsDB` is true.
 - `App.Run()` dispatches to command handlers in `app.go`.
-- `Open()` in `store.go` sets up pragmas, creates schema, runs migrations, infers prefix, syncs public IDs.
+- `Open()` in `store.go` sets up pragmas, creates schema, runs migrations, infers prefix, numbers issues that have no public ID.
 - Single package `internal/ait` split by concern, not by domain.
 
 ## Domain Model
@@ -41,12 +41,13 @@ claude/                     Skills and agent docs for Claude Code integration
 - **Issue types**: `initiative` > `epic` > `task` (hierarchy enforced)
 - **Statuses**: `open`, `in_progress`, `closed`, `cancelled`
 - **Priorities**: `P0`-`P4` (lexical ordering)
-- **IDs**: `<prefix>-<sqid>` for roots, `.1`, `.1.1` etc for children
+- **IDs**: `<prefix>-<sqid>` for roots, `.1`, `.1.1` etc for children. Never renumbered; gaps are normal
 - Dependencies are many-to-many with cycle detection
 - Claims use `claimed_by`/`claimed_at` fields for multi-agent coordination
 
 ## Key Invariants
 
+- A public ID keeps its issue for the issue's lifetime; only `init --prefix` rewrites IDs, and it keeps the suffix path. A deleted child's suffix is not reissued (`issues.last_child_suffix`).
 - Initiatives cannot have parents; epics can only be children of initiatives; tasks can only be children of epics or other tasks.
 - `ready` returns open/in_progress issues with no non-closed blockers, ordered by priority then creation time.
 - `list` hides closed/cancelled unless `--all` or explicit `--status`.
@@ -63,7 +64,7 @@ claude/                     Skills and agent docs for Claude Code integration
 
 ## Schema Migrations
 
-Four numbered migrations (baseline, claim fields, initiative type, flush history tables). Append-only, one transaction per step. Also handles legacy TEXT-ID schema upgrade.
+Five numbered migrations (baseline, claim fields, initiative type, flush history tables, highest child suffix). Append-only, one transaction per step, which also records the version. Also handles legacy TEXT-ID schema upgrade.
 
 ## Status
 

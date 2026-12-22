@@ -152,7 +152,7 @@ func DefaultPrefix() (string, error) {
 	return NormalizePrefix(filepath.Base(root))
 }
 
-func ensureProjectPrefix(ctx context.Context, db *sql.DB) (string, error) {
+func ensureProjectPrefix(ctx context.Context, db querier) (string, error) {
 	row := db.QueryRowContext(ctx, `SELECT prefix FROM project_config WHERE id = 1`)
 
 	var prefix string
@@ -191,7 +191,7 @@ func ensureProjectPrefix(ctx context.Context, db *sql.DB) (string, error) {
 	return prefix, nil
 }
 
-func setProjectPrefix(ctx context.Context, db *sql.DB, prefix string) (string, error) {
+func setProjectPrefix(ctx context.Context, db querier, prefix string) (string, error) {
 	normalized, err := NormalizePrefix(prefix)
 	if err != nil {
 		return "", err
@@ -210,7 +210,7 @@ func setProjectPrefix(ctx context.Context, db *sql.DB, prefix string) (string, e
 	return normalized, nil
 }
 
-func inferPrefixFromIssues(ctx context.Context, db *sql.DB) (string, error) {
+func inferPrefixFromIssues(ctx context.Context, db querier) (string, error) {
 	row := db.QueryRowContext(
 		ctx,
 		`SELECT public_id
@@ -249,9 +249,9 @@ func inferPrefixFromIssues(ctx context.Context, db *sql.DB) (string, error) {
 }
 
 func (a *App) ensureProjectPrefix(ctx context.Context) (string, error) {
-	return ensureProjectPrefix(ctx, a.db)
+	return ensureProjectPrefix(ctx, a.q)
 }
 
 func (a *App) setProjectPrefix(ctx context.Context, prefix string) (string, error) {
-	return setProjectPrefix(ctx, a.db, prefix)
+	return setProjectPrefix(ctx, a.q, prefix)
 }

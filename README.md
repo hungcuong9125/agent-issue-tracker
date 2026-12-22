@@ -338,7 +338,7 @@ Examples:
 
 If no prefix has been set yet, the tool will infer one automatically the first time you use it by normalizing the current project directory basename.
 
-The prefix is stored in local project configuration inside the SQLite database. Running `init --prefix ...` later will update the stored prefix and re-key existing public issue IDs to match.
+The prefix is stored in local project configuration inside the SQLite database. Running `init --prefix ...` later will update the stored prefix and re-key existing public issue IDs to match: only the prefix part changes, each issue keeps its own suffix (`old-abc.3` becomes `new-abc.3`).
 
 Public issue IDs are hierarchical:
 
@@ -347,6 +347,8 @@ Public issue IDs are hierarchical:
 - first grandchild: `<prefix>-<sqid>.1.1`
 
 This makes parent-child structure visible directly in the identifier while keeping the root segment compact and readable.
+
+An ID keeps meaning the same issue for as long as that issue exists. Deleting a child leaves its siblings' IDs alone, so numbering can have gaps, and the number of a deleted child is not given to a later one. The only thing that changes existing IDs is `init --prefix`.
 
 ## Custom Database Path
 
@@ -361,7 +363,7 @@ This is useful for git worktrees (pointing back to the main repo's database), ke
 
 ## Schema Versioning
 
-The database schema is managed through a forward-only migration system. Each migration is numbered and runs in its own transaction. On startup, the tool checks the current schema version and applies any pending migrations automatically.
+The database schema is managed through a forward-only migration system. Each migration is numbered and runs in its own transaction, which also records the new version, so an interrupted upgrade resumes on the next run. On startup, the tool checks the current schema version and applies any pending migrations automatically.
 
 This means you can update the `ait` binary and your existing database will be upgraded transparently — no manual steps required. The current schema version is visible via `ait config`.
 
