@@ -22,6 +22,9 @@ func ProjectRoot() (string, error) {
 	for {
 		if _, err := os.Stat(filepath.Join(current, ".git")); err == nil {
 			root = current
+			if main, ok := mainCheckoutFromGitFile(filepath.Join(current, ".git")); ok {
+				root = main
+			}
 			break
 		}
 		parent := filepath.Dir(current)
