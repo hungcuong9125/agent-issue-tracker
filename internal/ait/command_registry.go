@@ -300,7 +300,8 @@ By default, returns a slim ref. Use --long to get the full Issue record back.
 
 Flags:
   --title <text>         New title
-  --description <text>   New description (use @file to read from a file)
+  --description <text>   New description (use @file to read from a file;
+                         "" clears it)
   --status <status>      New status (open, in_progress, closed, cancelled)
   --priority <P0-P4>     New priority
   --claim <agent-name>   Claim the issue for an agent as part of the update
