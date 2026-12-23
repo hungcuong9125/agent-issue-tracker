@@ -34,7 +34,7 @@ The download links in the README and `go install ...@latest` fetch upstream's bu
 What `ait self-update` does depends on how the binary was built:
 
 - **Built as shown above:** it has no version number, so `self-update` does nothing and looks nowhere. Update by building again.
-- **Released from this repository:** the release workflow builds in the version and the address of the repository it runs in, so the binary looks at this fork's releases and updates from them. Until the fork has published a release, the lookup fails with `unexpected status: 404`. The exception is a binary kept in Go's `bin` directory (`~/go/bin`): `self-update` takes it for a `go install` and suggests the command that installs upstream's build. Do not follow that.
+- **Released from this repository:** the release workflow builds in the version and the address of the repository it runs in, so the binary looks at this fork's releases, never upstream's. The fork's releases are named after the upstream version they are built on plus a fork revision, such as `v1.20.4-hc.1`, so that they can never share a number with a release of upstream's. `ait version` and `self-update` only compare plain `vX.Y.Z` numbers: for such a build they report it as the latest and do not update it. Update by downloading the next release from this repository's releases page.
 - **Released by upstream:** it looks at upstream's releases and never switches to this fork.
 
 ## Taking an upstream release

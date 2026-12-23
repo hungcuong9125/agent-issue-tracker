@@ -5,9 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-This is the changelog of a fork (see [FORK.md](FORK.md)). Entries with a version number are upstream's, except the one marked as the fork's own v1.15.0.
+This is the changelog of a fork (see [FORK.md](FORK.md)). Entries with a version number are upstream's, except the fork's own: those named `<upstream version>-hc.<n>`, and the one marked as the fork's v1.15.0.
 
 ## [Unreleased]
+
+## [1.20.4-hc.1] - 2026-12-23
 
 This fork is now upstream v1.20.4 plus the additions listed here. It used to be upstream v1.15.0 with its own fixes; upstream has since fixed most of the same defects, and its versions of those fixes replace the fork's.
 
@@ -339,7 +341,8 @@ First stable release. Core feature set:
 - Forward-only schema migration system
 - Custom database path via `--db`
 
-[Unreleased]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.4...HEAD
+[Unreleased]: https://github.com/hungcuong9125/agent-issue-tracker/compare/v1.20.4-hc.1...HEAD
+[1.20.4-hc.1]: https://github.com/hungcuong9125/agent-issue-tracker/releases/tag/v1.20.4-hc.1
 [1.20.4]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.3...v1.20.4
 [1.20.3]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.2...v1.20.3
 [1.20.2]: https://github.com/ohnotnow/agent-issue-tracker/compare/v1.20.1...v1.20.2
