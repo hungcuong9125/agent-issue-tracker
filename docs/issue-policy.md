@@ -47,13 +47,12 @@ condition that closes it, it is not an issue.
 
 Split into two tasks when there are two independent decisions, or two disjoint
 write scopes. Do not split by file, by phase, or to give each seat something to
-hold — that is staffing, and the tree does not model staffing (`ait` skill,
-"Bookkeeping, not staffing"). Subtasks go one level deep at most.
+hold — that is staffing, and the tree does not model staffing. Subtasks go
+one level deep at most.
 
-## Structure is expensive to undo
+## Structure is awkward to undo
 
-`ait update --parent` is rejected: an issue cannot be moved after it is
-created. Correcting a misfiled issue means creating it in the right place and
-closing the old one with a note pointing at the new id. So a wrong container is
-paid for permanently, while a missing one costs a single `create` later — when
-unsure, do not create the container.
+`ait update <id> --parent <new-parent>` moves a misfiled issue, but the issue and
+all its children get new ids. The old ids still resolve, yet every note and
+commit that quotes one now needs a lookup. A missing container costs a single
+`create` later — when unsure, do not create the container.

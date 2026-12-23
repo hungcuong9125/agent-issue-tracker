@@ -39,7 +39,7 @@ func generateBashCompletion() string {
 		fmt.Fprintf(&flagCases, "                COMPREPLY=($(compgen -W \"%s\" -- \"${cur}\"))\n", flags)
 		fmt.Fprintf(&flagCases, "                return\n")
 		fmt.Fprintf(&flagCases, "            fi\n")
-		fmt.Fprintf(&flagCases, "            ;;&\n")
+		fmt.Fprintf(&flagCases, "            ;;\n")
 	}
 
 	return fmt.Sprintf(`_ait_completions() {
@@ -161,7 +161,6 @@ _ait() {
     local -a statuses=(open in_progress closed cancelled)
     local -a types=(task epic initiative)
     local -a priorities=(P0 P1 P2 P3 P4)
-    local -a sort_orders=(oldest newest)
 
     _ait_issue_ids() {
         local -a ids
@@ -217,15 +216,15 @@ _ait() {
                 '--type[Filter by type]:type:(${types})' \
                 '--priority[Filter by priority]:priority:(${priorities})' \
                 '--parent[Filter by parent]:id:_ait_issue_ids' \
-                '--sort[Creation-time order]:sort:(${sort_orders})' \
+                '--sort[Creation-time order]:sort:(oldest newest)' \
                 '--limit[Maximum results]:count:' \
                 '--offset[Results to skip]:count:'
             ;;
         search)
             _arguments \
+                '--sort[Creation-time order]:sort:(oldest newest)' \
                 '--limit[Maximum results]:count:' \
-                '--offset[Results to skip]:count:' \
-                '--sort[Creation-time order]:sort:(${sort_orders})'
+                '--offset[Results to skip]:count:'
             ;;
         create|add)
             _arguments \

@@ -1,5 +1,5 @@
 ---
-name: ait-usage
+name: ait
 description: >
   Local-first issue tracker for coding agents. Use when planning work, tracking
   multi-step tasks, modelling dependencies, coordinating between agents, or
@@ -56,7 +56,22 @@ ait update <id> --status in_progress   # Start working
 ait update <id> --status open          # Back to open
 ait update <id> --title "New title"    # Change title
 ait update <id> --priority P0          # Change priority
+ait update <id> --description @spec.md # Replace the description (whole text, not a diff)
+ait update <id> --description - <<'EOF' # Or via heredoc on stdin
+Whole new description here.
+EOF
+ait update <id> --parent <epic-id>     # Move under another parent (children come too)
+ait update <id> --parent ""            # Make it a standalone root issue
 ```
+
+A move gives the issue and its children new IDs; the response shows the new
+one. Old IDs keep working everywhere, and `ait show <old-id>` returns the
+issue with `moved_from` set to the ID you asked for, so you can follow an old
+reference from a note or commit without any extra step.
+
+**Read before you write.** `ait show <id>` first, then `update`. The tool records which session showed an issue, and `update --title/--description` and `close --note` are refused (`unread` error) unless you showed it within the last hour. This is the same rule as reading a file before editing it, and it exists because an agent once overwrote a hand-written issue body without having looked at it. If the refusal says the show was too long ago, run `show` again and re-read it; your context may have been compacted since. `--dangerously-skip-read-check` overrides the guard and should almost never appear in your commands.
+
+Two more refusals: an empty `--description` is rejected, and a replacement under half the length of the existing description is rejected as a likely diff or summary unless you pass `--force`. Only use `--force` when you have just read the old body and mean to replace it.
 
 ### Close / Cancel / Reopen
 ```bash
@@ -106,8 +121,9 @@ issues before deciding what to do.
 ait delete <id> --force             # permanently remove a single issue
 ait delete <id> --force --cascade   # remove the issue and its whole subtree
 ```
-`delete` is for genuine mistakes — a fat-fingered duplicate, a throwaway, an
-issue created against the wrong parent. It is **irreversible** and, unlike
+`delete` is for genuine mistakes — a fat-fingered duplicate, a throwaway. An
+issue created against the wrong parent should be moved with
+`update --parent` instead. It is **irreversible** and, unlike
 flush, records **nothing**: the issue, its notes, and its dependency links are
 gone for good. The response is `{ "deleted": [refs] }`, listing exactly what
 was removed.
@@ -185,10 +201,8 @@ IDs are auto-generated with the project prefix:
 
 The parent-child structure is visible directly in the identifier. For a full
 three-tier setup: `proj-abc` (initiative) -> `proj-abc.1` (epic) -> `proj-abc.1.1` (task).
-
-IDs are stable: an ID keeps meaning the same issue for as long as it exists.
-Deleting a child does not renumber its siblings, so gaps are normal, and a
-deleted child's number is not reused. Only `init --prefix` changes existing IDs.
+A child keeps its number for life, so gaps (`.1`, `.3`) just mean a sibling
+was deleted or moved away.
 
 ## Workflow Pattern
 
@@ -201,6 +215,41 @@ deleted child's number is not reused. Only `init --prefix` changes existing IDs.
 7. **Close**: `ait close <id>` (or `--cascade` for an epic and its children)
 8. **Next**: `ait ready` again to find the next unblocked item
 9. **End of session**: `ait status` for an overall summary
+
+## Turning a Plan into Issues
+
+When a settled discussion or plan becomes a set of issues, the `spec-crafting`
+skill (if installed) covers how to write each one so a fresh agent can pick it
+up cold. This section is the ait side of that job.
+
+1. **Check for overlap first.** Run `ait list --all` and `ait search "<keyword>"`
+   for anything related. If you find overlap, ask the user before creating more.
+   If the user named a parent, `ait show` it; if its description is thin,
+   improve it before adding children.
+2. **Pick the top of the tree.** A feature with several epics gets an
+   `initiative` holding the vision document (background, problem, vision,
+   success criteria, principles, phases), with epics under it. A smaller
+   feature needs only an epic, which then holds the vision. The initiative or
+   epic carries the "why"; tasks carry the "what" and can be terse on context
+   because the parent covers it.
+3. **Add a tracker per phase.** One task per phase ("Phase 2: Service layer")
+   with no implementation detail. It blocks every issue in the next phase, so
+   `ait ready` only offers work whose phase has started:
+   `ait dep add <next-phase-issue> <phase-1-tracker>`.
+4. **Name prerequisites by ID** in each description ("Uses the Team model from
+   `proj-abc.2`"), as well as wiring them with `ait dep add`. A cold reader
+   follows the thread by ID.
+5. **Record rejected paths in `ant`**, not in issue descriptions, and reference
+   the ant entry from the epic, so a fresh agent doesn't reach for a ruled-out
+   approach.
+6. **Offer an amnesia check; don't just run it.** The `ait-amnesia-check` agent
+   reads a handful of issue IDs with no conversation context and shows what it
+   would build from each. It is slow and costs the user real money, so ask
+   first. Give it the foundation issues plus one or two deep in the dependency
+   chain. Never ask it for a verdict: diff its demonstration against what was
+   intended, and patch the issue wherever it guessed wrong or got stuck.
+
+The `plan-to-ait` agent does all of this from a plan file in `~/.claude/plans/`.
 
 ## Output Modes
 
@@ -249,14 +298,7 @@ database may simply not use ait. Check with the user before initialising a
 project that isn't yours.
 
 If no prefix is set, one is inferred from the directory name. The prefix can be
-changed later with `init --prefix` — existing IDs are re-keyed
-automatically, each keeping its own suffix.
-
-Two errors mean this copy of `ait` is older than the database: `needs a newer
-ait` in the message, or the code `schema_too_new`. The command changed nothing.
-Do not work around it or edit the database: tell the user to run
-`ait self-update` or install the current release, then retry.
-
+changed later with `init --prefix` — existing IDs are re-keyed automatically.
 In a git repository, `init` also ensures `.ait/` is in `.gitignore`; outside
 one, its output carries a `note` saying that step was skipped.
 

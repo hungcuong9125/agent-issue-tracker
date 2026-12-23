@@ -203,6 +203,9 @@ func TestRunSelfUpdate_HappyPath(t *testing.T) {
 	if !strings.Contains(out.String(), "Updated to v9.9.9") {
 		t.Errorf("expected confirmation, got %q", out.String())
 	}
+	if !strings.Contains(out.String(), "ait install-skills --dry-run") {
+		t.Errorf("expected a pointer to install-skills --dry-run, got %q", out.String())
+	}
 }
 
 func TestRunSelfUpdate_AlreadyLatest(t *testing.T) {
